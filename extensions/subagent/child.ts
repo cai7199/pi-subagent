@@ -86,14 +86,23 @@ export function currentDeadlineMs(taskDir: string, envRaw: string | undefined): 
 	return deadlineMsOf(envRaw);
 }
 
-type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+const CHILD_OUTPUT_SCHEMA = Type.Object({
+	ok: Type.Boolean(),
+	text: Type.String(),
+});
+
+type ToolResult = {
+	content: Array<{ type: "text"; text: string }>;
+	isError?: boolean;
+	structuredContent: { ok: boolean; text: string };
+};
 
 function ok(text: string): ToolResult {
-	return { content: [{ type: "text", text }] };
+	return { content: [{ type: "text", text }], structuredContent: { ok: true, text } };
 }
 
 function bad(text: string): ToolResult {
-	return { content: [{ type: "text", text }], isError: true };
+	return { content: [{ type: "text", text }], isError: true, structuredContent: { ok: false, text } };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -155,6 +164,7 @@ export default function subagentChildExtension(pi: {
 		description: reportToolDescription(),
 		promptSnippet: REPORT_TOOL_PROMPT_SNIPPET,
 		promptGuidelines: reportPromptGuidelines(agent),
+		outputSchema: CHILD_OUTPUT_SCHEMA,
 		parameters: reportParametersFor(agent),
 
 		async execute(_toolCallId: string, params: unknown): Promise<ToolResult> {
@@ -189,6 +199,7 @@ export default function subagentChildExtension(pi: {
 		description: ASK_PARENT_TOOL_DESCRIPTION,
 		promptSnippet: ASK_PARENT_PROMPT_SNIPPET,
 		promptGuidelines: ASK_PARENT_PROMPT_GUIDELINES,
+		outputSchema: CHILD_OUTPUT_SCHEMA,
 		parameters: Type.Object({
 			question: Type.String({
 				minLength: 1,

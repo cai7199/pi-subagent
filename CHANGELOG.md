@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 — 2026-12-04
+
+### Changed
+
+- `subagent`, `subagent_ops`, `report`, and `ask_parent` now declare `outputSchema` and return `structuredContent` with a fixed shape. Codemode scripts get objects; text output is unchanged.
+
 ## 0.1.4 — 2026-12-04
 
 ### Changed

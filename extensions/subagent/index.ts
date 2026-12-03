@@ -166,9 +166,40 @@ export function isNoiseStderr(text: string): boolean {
 	return NOISE_STDERR.test(text);
 }
 
-/** 工具返回：`details` 是 `AgentToolResult` 的必填字段（这些工具没有 outputSchema，也没人渲染细节，留 undefined 而非省略） */
-function textResult(text: string, isError = false) {
-	return { content: [{ type: "text" as const, text }], isError, details: undefined };
+type SubagentStructured = {
+	ok: boolean;
+	text: string;
+	taskIds: string[];
+	runId: string;
+	accepted: string[];
+	rejected: string[];
+};
+
+/** 两个工具共用的结构化外壳：固定形状，脚本不用先判字段在不在。 */
+const SUBAGENT_OUTPUT_SCHEMA = Type.Object({
+	ok: Type.Boolean(),
+	text: Type.String(),
+	taskIds: Type.Array(Type.String()),
+	runId: Type.String(),
+	accepted: Type.Array(Type.String()),
+	rejected: Type.Array(Type.String()),
+});
+
+/** 工具返回：`details` 是 `AgentToolResult` 的必填字段（没人渲染细节，留 undefined 而非省略） */
+function textResult(
+	text: string,
+	isError = false,
+	extra: Omit<Partial<SubagentStructured>, "ok" | "text"> = {},
+): { content: Array<{ type: "text"; text: string }>; isError: boolean; details: undefined; structuredContent: SubagentStructured } {
+	const structuredContent: SubagentStructured = {
+		ok: !isError,
+		text,
+		taskIds: extra.taskIds ?? [],
+		runId: extra.runId ?? "",
+		accepted: extra.accepted ?? [],
+		rejected: extra.rejected ?? [],
+	};
+	return { content: [{ type: "text" as const, text }], isError, details: undefined, structuredContent };
 }
 
 // ── 会话级上下文 ────────────────────────────────────────────────────
@@ -1625,6 +1656,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		description: subagentToolDescription(rosterText, issueText),
 		promptSnippet: SUBAGENT_TOOL_PROMPT_SNIPPET,
 		promptGuidelines: subagentPromptGuidelines(MAX_RUNNING),
+		outputSchema: SUBAGENT_OUTPUT_SCHEMA,
 		parameters: Type.Object({
 			// 双重编码兜底（lib/tool-params.ts）：部分 provider 把 tasks 整个 JSON.stringify 成字符串——pi 原生层
 			// 按本 schema 校验在先，纯数组形状会当场拒收（报错只说 shape 不对，不提双重编码）；
@@ -1896,7 +1928,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				// 每个任务的目录跟「被派活仓库」走（meta.root 的同款落点），不再统一定指会话根
 				lines.push("", `${NO_POLL_TEXT}.`, ...acceptedDirs.map((d) => `dir: ${d}`));
 			}
-			return textResult(lines.join("\n"), rejected.length > 0 && accepted.length === 0);
+			const taskIds = accepted.map((line) => line.split(" · ")[0]).filter(Boolean);
+			return textResult(lines.join("\n"), rejected.length > 0 && accepted.length === 0, {
+				taskIds,
+				runId,
+				accepted,
+				rejected,
+			});
 		},
 	});
 
@@ -2496,6 +2534,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		label: "Subagent ops",
 		description: SUBAGENT_OPS_DESCRIPTION,
 		promptSnippet: SUBAGENT_OPS_PROMPT_SNIPPET,
+		outputSchema: SUBAGENT_OUTPUT_SCHEMA,
 		parameters: Type.Object({
 			op: Type.Union(
 				[
