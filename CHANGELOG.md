@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — 2026-12-03
+
+- `npm test` now runs on Node 22 and Node 26; Node 26 removed `--experimental-transform-types`.
+- `pack-check` auto-detects Pi's install tree under `~/.pi/agent/install/releases`, `PI_CODING_AGENT_DIR`, or `PI_RELEASES`.
+
 ## 0.1.0 — 2026-12-03
 
 First public release.
