@@ -90,15 +90,7 @@ To use a different directory, create `<agentDir>/subagent.json`:
 }
 ```
 
-A relative value resolves against `<agentDir>`. The old `<agentDir>/99extensions.json` form is still accepted for compatibility:
-
-```json
-{
-  "subagent": {
-    "agentsDir": "my-agents"
-  }
-}
-```
+A relative value resolves against `<agentDir>`. Only `<agentDir>/subagent.json` is read; the old `<agentDir>/99extensions.json` is ignored.
 
 If the configured directory is unreadable, loading falls back to `<agentDir>/agents`, then to the package's `agents/` directory.
 

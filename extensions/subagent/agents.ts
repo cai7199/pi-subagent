@@ -86,26 +86,16 @@ export function moduleDir(): string | undefined {
 
 export { agentDir };
 
-function readAgentsDirOverride(file: string): string | undefined {
+function configOverrideAgentsDir(): string | undefined {
 	try {
+		const file = join(agentDir(), "subagent.json");
 		if (!existsSync(file)) return undefined;
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as {
-			agentsDir?: unknown;
-			subagent?: { agentsDir?: unknown };
-		};
-		const dir = parsed.agentsDir ?? parsed.subagent?.agentsDir;
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as { agentsDir?: unknown };
+		const dir = parsed.agentsDir;
 		return typeof dir === "string" && dir.trim().length > 0 ? dir.trim() : undefined;
 	} catch {
 		return undefined;
 	}
-}
-
-/** 新文件 `subagent.json` 优先；旧 `99extensions.json` 里的 `subagent.agentsDir` 继续兼容。 */
-function configOverrideAgentsDir(): string | undefined {
-	return (
-		readAgentsDirOverride(join(agentDir(), "subagent.json")) ??
-		readAgentsDirOverride(join(agentDir(), "99extensions.json"))
-	);
 }
 
 /** 目录存在且真的能列出来才算可用；没权限 / 路径是文件都走回落。 */
@@ -125,7 +115,7 @@ export function bundledAgentsDir(): string {
 
 /**
  * agent 目录解析顺序：
- * 1. `<agentDir>/subagent.json` 的 `agentsDir`（旧 `99extensions.json` 的 `subagent.agentsDir` 兼容）
+ * 1. `<agentDir>/subagent.json` 的 `agentsDir`
  * 2. `<agentDir>/agents`（存在且可读）
  * 3. 随包 `agents/`（默认配置，含 reviewer）
  *

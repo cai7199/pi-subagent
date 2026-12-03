@@ -170,7 +170,11 @@ test("agentsDir：<agentDir>/agents 优先，subagent.json 覆盖，缺失回落
 		mkdirSync(user);
 		assert.equal(agentsDir(), user, "用户目录存在时优先");
 		const custom = join(root, "custom");
+		const legacy = join(root, "legacy");
 		mkdirSync(custom);
+		mkdirSync(legacy);
+		writeFileSync(join(root, "99extensions.json"), JSON.stringify({ subagent: { agentsDir: legacy } }));
+		assert.equal(agentsDir(), user, "旧 99extensions.json 不再读取");
 		writeFileSync(join(root, "subagent.json"), JSON.stringify({ agentsDir: "custom" }));
 		assert.equal(agentsDir(), custom, "subagent.json 的 agentsDir 生效");
 		rmSync(custom, { recursive: true, force: true });

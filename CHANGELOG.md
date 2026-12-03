@@ -1,9 +1,13 @@
 # Changelog
 
+## 0.1.3 — 2026-12-03
+
+- Removed the legacy `<agentDir>/99extensions.json` lookup. Agent directory overrides are read only from `<agentDir>/subagent.json`.
+
 ## 0.1.2 — 2026-12-03
 
 - Agent definitions now load from `<agentDir>/agents` by default, falling back to the package's `agents/` directory when it is missing or unreadable.
-- Directory overrides moved to `<agentDir>/subagent.json` (`{"agentsDir":"..."}`). The old `<agentDir>/99extensions.json` form remains supported.
+- Directory overrides moved to `<agentDir>/subagent.json` (`{"agentsDir":"..."}`).
 
 ## 0.1.1 — 2026-12-03
 
