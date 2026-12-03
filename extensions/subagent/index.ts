@@ -1732,7 +1732,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				const cwdMissing = !(existsSync(baseCwd) && statSync(baseCwd).isDirectory());
 				if (cwdMissing) {
 					problems.push(
-						`cwd does not exist or is not a directory (${baseCwd}) — create it first: a dispatch never creates its own working directory, and a missing one is almost always a typo`,
+						`cwd does not exist (${baseCwd}); create it first (dispatch does not create it)`,
 					);
 				}
 				// 预检 1：worker 必须自己点名仓库 —— diff 最终归到那个仓库的 HEAD，
@@ -1760,7 +1760,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						const checked = resolveDeclaredPaths(repoKey, rawPaths);
 						if (checked.outOfRoot.length > 0) {
 							problems.push(
-								`declared paths must resolve inside the repository ${repoKey} — outside refused: ${checked.outOfRoot.join(", ")} (relative paths resolve against the repo root, not the task cwd)`,
+								`declared paths outside repository ${repoKey}: ${checked.outOfRoot.join(", ")}; rewrite relative to the repo root (not the task cwd)`,
 							);
 						} else {
 							declaredPaths = checked.paths;

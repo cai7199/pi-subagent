@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 — 2026-12-04
+
+### Changed
+
+- Model-facing prompts tightened: `subagent_ops` resume names the resumable states, `report` and `ask_parent` say what they do in fewer words, and dispatch errors carry the rejected cwd/path plus one next action. Unknown frontmatter keys no longer print the full key table.
+
 ## 0.1.3 — 2026-12-03
 
 - Removed the legacy `<agentDir>/99extensions.json` lookup. Agent directory overrides are read only from `<agentDir>/subagent.json`.

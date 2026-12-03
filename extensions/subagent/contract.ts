@@ -856,7 +856,7 @@ export const SHORTCUT_F2_DESCRIPTION = "View subagents (overlay)";
 export const SUBAGENTS_COMMAND_DESCRIPTION = "View the live subagent transcript";
 
 export const SUBAGENT_OPS_DESCRIPTION =
-	"Subagent ops, one per call. status: list this session's tasks — finished ones stay listed. interrupt: stop a queued or running task; worktree and branch stay. resume: restart a stopped task — running/queued is stopped in this call, no interrupt first; finished tasks cannot be resumed, dispatch a new one; omit taskId to list; note appends an instruction. reply: answer the task's pending question. merge: apply the worker's diff, or selected paths, to this checkout (no commit). drop: kill and discard a task in any state.";
+	"Subagent ops, one per call. status: list this session's tasks — finished ones stay listed. interrupt: stop a queued or running task; worktree and branch stay. resume: revive a task in `aborted`, `fail` or `timeout`; a live one is restarted without a separate interrupt; `done` cannot resume — dispatch new; omit taskId to list; note appends an instruction. reply: answer the task's pending question. merge: apply the worker's diff, or selected paths, to this checkout (no commit). drop: kill and discard a task in any state.";
 export const PARAM_OPS_OP = "Which op: status / interrupt / resume / reply / merge / drop.";
 export const PARAM_OPS_TASK_ID =
 	"Task id; a unique short form is enough (`2-c939` for `t2-c939`). Required for interrupt, reply, merge, drop — omit for resume to list resumable tasks.";
@@ -871,7 +871,7 @@ export const PARAM_OPS_PATHS =
 // 与 §4 的分工：§4 管“字段能不能过”，这里管“怎么用人话说明白”。
 
 export function reportToolDescription(): string {
-	return `Deliver the result to the caller. Acceptance ends the task: the caller receives this report and nothing else — your last chat message is discarded.\n\nYour \`summary\` is the answer, written for a reader who has none of your context: answer first, evidence second.`;
+	return `Deliver the result to the caller. Acceptance ends the task — only this report is delivered; your last chat message is discarded.\n\nYour \`summary\` is the answer, written for a reader who has none of your context: answer first, evidence second.`;
 }
 
 export const REPORT_TOOL_PROMPT_SNIPPET = "Deliver the final structured report to the caller (ends the task)";
@@ -893,7 +893,7 @@ export function reportPromptGuidelines(agent: ReportAgent): string[] {
 		// worker：在第 0 条（report 只能用一次）之后插入「别拿 report 提问」——report 被接受任务就结束，
 		// 夹在里面的问题没人回答，等于白做一次交卷；提问走 ask_parent。
 		common[0],
-		"Never use it to ask a question — that is ask_parent's job.",
+		"Never use `report` to ask a question; use `ask_parent` instead.",
 		common[1],
 	];
 }
@@ -937,12 +937,12 @@ export function finalWindowPrompt(agent: string): string {
 }
 
 export const ASK_PARENT_TOOL_DESCRIPTION =
-	"Ask the caller when the request is unclear, when the repo no longer matches the brief, or when you hit something you cannot resolve yourself — including a sandbox refusal, which is the caller's work to do, not a wall to route around.";
+	"Ask for a decision or clarification.";
 
 export const ASK_PARENT_PROMPT_SNIPPET = "Ask the caller a blocking question";
 
 export const ASK_PARENT_PROMPT_GUIDELINES = [
-	"Ask rather than route around a blocker: an ambiguous request, a brief the repo no longer matches, or a refusal that replaces your tool's own output — the harness names the rule or sandbox and says not to retry (installs, git writes, downloads, paths outside your roots, secrets), or an OS permission error suggests a fix — report what you ran and what came back, then ask. A failing test or type error is yours to diagnose. One question is cheaper than guessing.",
+	"Ask when the request is unclear, the repo no longer matches the brief, or a sandbox/permission refusal blocks you — do not route around it. Report what you ran and what came back, then ask. A failing test or type error is yours to diagnose. One question is cheaper than guessing.",
 ];
 
 export const PARAM_ASK_QUESTION = "One self-contained question, including what you already know and the option you would pick.";

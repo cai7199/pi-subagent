@@ -238,9 +238,11 @@ export function parseAgentSpec(name: string, source: string, file: string, origi
 	// 首行报键名，随后按固定顺序逐键列出合法值 / 默认值（文档就在报错里，不在别处）
 	const unknown = Object.keys(data).filter((key) => !AGENT_FRONTMATTER_KEYS.has(key));
 	if (unknown.length > 0) {
-		const keyDocs = AGENT_FRONTMATTER_KEY_DOCS.map(({ key, doc }) => `  ${key}: ${doc}`).join("\n");
+		const nameHint = unknown.some((key) => key === "name" || key === "agent")
+			? "; the agent name comes from the filename"
+			: "";
 		throw new Error(
-			`agent "${name}" has unknown frontmatter key(s): ${unknown.join(", ")} (allowed: ${AGENT_FRONTMATTER_KEY_DOCS.map(({ key }) => key).join(", ")}; the agent name comes from the filename)\n${keyDocs}`,
+			`agent "${name}" has unknown frontmatter key(s): ${unknown.join(", ")}; allowed: ${AGENT_FRONTMATTER_KEY_DOCS.map(({ key }) => key).join(", ")}${nameHint}`,
 		);
 	}
 
