@@ -1,0 +1,924 @@
+/**
+ * subagent-sandbox：**只注入子代理进程**（worker.md 的 extensions 里挂它）。
+ *
+ * 定位：防手滑，不是安全边界。Windows 上没有便宜的内核级沙箱，这里只是把“手一滑写到
+ * C:\ 或主仓库”的路径挡下来，并留下审计。刻意不做的事：`codemode` 的 `code` 参数本身不审
+ * （它能在进程内跑任意 JS），但它的一切外伸手段（`tools.powershell` / `tools.write` …）都经
+ * `ctx.executeTool` → `_executeNestedToolCall` → `tool_call` 钩子，与直接调用同等约束；
+ * 不做路径白名单之外的内核隔离，不防蓄意绕过。
+ *
+ * 允许根：
+ *   - `SUBAGENT_WORKTREE`（worker 的 worktree）
+ *   - `SUBAGENT_TASK_DIR`（任务目录：会话、报告、tmp）
+ * 两者取并集；环境变量缺失时（不该发生）本扩展直接放行并记一条审计。
+ *
+ * 闸门：
+ *   1. `write`/`edit`（写模式）的路径参数必须落在允许根内；读类工具（read 模式）全局放开；
+ *   2. `powershell`/`bash` 命令里的绝对路径、`~`、`$env:XXX` 展开后越界即拒；
+ *      安装类命令一律否决（理由为防止下载执行与供应链污染，不再是「junction 写穿」）；
+ *      发布/凭据/全局 shim/改包配置类（publish、token、corepack、config set…）单独否决，理由文案区分开；
+ *   3. 写命令碰到运行时安装树（releases/<版本>/、runtime/node_modules/ 与依赖树）一律拒绝；
+ *      只读命令与 icacls 权限操作豁免——B1/B2 是尽力而为的文本检查，不是安全边界；
+ *   4. 每次工具调用追加 `<taskDir>/paths.log`：`ISO<TAB>ALLOW|BLOCK<TAB>tool<TAB>详情`；
+ *   5. 残余缺口：`write`/`edit` 只查路径不查内容，`node <file>` 内容盲；兜底是 Node permission model
+ *      的 fs 写白名单（rpc.ts:462-480，依赖树不进白名单，但 worktree 内的 node_modules 在白名单内）。
+ */
+import { appendFileSync, mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { inside, pathKey } from "../lib/paths.ts";
+import { toolPath } from "../lib/tool-path.ts";
+import { resolveDepsDir } from "./deps-guard.ts";
+import {
+	SANDBOX_DOWNLOAD_EXEC_REASON,
+	SANDBOX_GIT_DIR_REASON,
+	SANDBOX_GIT_WRITE_REASON,
+	SANDBOX_INSTALL_REASON,
+	SANDBOX_NODE_MODULES_REASON,
+	SANDBOX_READONLY_SHELL_TEXT,
+	SANDBOX_RELEASE_MUTATION_REASON,
+	sandboxInlineEvalText,
+	sandboxInteropText,
+	sandboxOutsideRootsText,
+	sandboxRuntimeWriteText,
+} from "./contract.ts";
+
+const PATH_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "office-docx"]);
+const WRITE_TOOLS = new Set(["write", "edit"]);
+const COMMAND_TOOLS = new Set(["powershell", "bash"]);
+/**
+ * 读写由 `op` 决定的工具。office-docx 是 codemode-only 的单一工具：`office_read` / `office_render`
+ * 只读目标，`office_write` / `office_edit` 才落盘。**它写盘靠 Python 子进程**，Node 的 permission
+ * model 管不到子进程（见 rpc.ts 里那句「被 spawn 的非 Node 程序不受 permission model 约束」），
+ * 所以这里是它唯一的越界闸门。漏掉它的后果：worker 能往 worktree 外面写 .docx/.xlsx/.pptx，
+ * 而 `--allow-fs-write` 拦不住。
+ */
+const OP_WRITE_TOOLS = new Set(["office-docx"]);
+const WRITE_OPS = new Set(["office_write", "office_edit"]);
+
+/**
+ * 安装类一律否决。动词表只收「安装/装卸」形态（i/in/install/add/ci/global/remove/rm/un/uninstall/up/upgrade/dlx）：
+ * 合法用法 `npm ls`、`npm --version`、`npm run build`、`pnpm run dev`、`yarn build`、`bun test` 的动词（ls/run/build/test…）
+ * 都不在表里，不受影响。动词前允许零或多轮「标志单元」：每轮 = 一个标志（`-x/--xxx`，可带
+ * `=值` 或后续一个空格分隔的参数值）+ 空白。值组可选且靠回溯，布尔标志（如 `-g`）不会把
+ * 后面的动词当参数吃掉，带值标志（`--prefix E:/x`）能把值与后面的动词分开；覆盖
+ * `npm -g i`、`npm --prefix E:/x install`、`npm --no-audit --no-fund install`、`bun --production i`
+ * 这类标志在动词前的写法。文本闸是尽力而为，配合 node_modules 写黑名单兜底。
+ */
+const INSTALL_PATTERN =
+	/(?:^|[\s;&|(`])(?:npm|pnpm|yarn|bun)\s+(?:(?:-{1,2}[a-z0-9][a-z0-9-]*(?:=[^\s]+)?)(?:\s+\S+)?\s+)*(?:i|in|install|add|ci|global|remove|rm|un|uninstall|up|upgrade|update|link|unlink|rebuild|prune|dedupe|dlx)\b/i;
+const PIP_PATTERN = /(?:^|[\s;&|(`])pip3?\s+install\b/i;
+/**
+ * npx / `npm exec` 的取舍：不全拦——npx 是一次性调本地已装二进制的合法常用法（`npx tsc --noEmit`、`npx eslint .`）；
+ * 只拦「下载并执行远端包」的形态：前置标志带 `-y|--yes`（免确认直接装）或 `-p|--package`（指名包下载），
+ * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读 shell 的 READONLY_FIRST_TOKENS 里，
+ * 只读形态（explorer）由 :389 白名单天然拦死，这里只收紧 worker 写模式。
+ */
+/** `npx -y pkg` / `npx --yes pkg` / `npm exec -y x`：-y/--yes 不带参，后面任意 token 都是远端包名 */
+const NPX_MARKER = /(?:^|[\s;&|(`])(?:npx|npm\s+exec)(?:\s+-{1,2}[a-z0-9][a-z0-9-]*)*\s+(?:-y|--yes)\b/i;
+/** `npx -p typescript tsc` / `npx --package ts tsc`：包名标志；标志可零或多个（带参的在标志组里被吃掉） */
+const NPX_FLAG_VALUE =
+	/(?:^|[\s;&|(`])(?:npx|npm\s+exec)(?:\s+-{1,2}[a-z0-9][a-z0-9-]*(?:=[^\s]+)?(?:\s+\S+)?)*(?:\s+(?:-p|--package)\b)/i;
+/** 安装动词形态：`npx add x` / `npx install x`（标志可零或多个，动词是紧跟 token） */
+const NPX_INSTALL_VERB =
+	/(?:^|[\s;&|(`])(?:npx|npm\s+exec)\s+(?:(?:-{1,2}[a-z0-9][a-z0-9-]*(?:=[^\s]+)?|-{1,2}[a-z0-9][a-z0-9-]*\s+\S+)*\s+)?(?:i|in|install|add|remove|uninstall)\b/i;
+const REMOTE_EXEC_PATTERN =
+	new RegExp(`(?:${NPX_MARKER.source}|${NPX_FLAG_VALUE.source}|${NPX_INSTALL_VERB.source})`, "i");
+/**
+ * 命令层安装拦截（维护边界见 docs/subagent-audit.md）：非 node 包管理器的安装类动词——实测漏网清单的 15 种管理器。
+ * 形态 `<管理器> <install 类动词>`（含 `uv tool install` / `uv pip install` / `dotnet tool install` 两段动词）。
+ * 附带「下载即执行」形态：`uvx <pkg>` / `bunx <pkg>` / `bun x <pkg>` 本身即下载并运行远端包，任意调用都拦。
+ * 动词表不是完整枚举：真实子命令可能更多，误伤时再评估白名单。
+ * 不要把这条塞进 INSTALL_PATTERN 本体——那个正则的「标志单元 + 回溯」逻辑是为 node 四件套的
+ * `-g i` / `--prefix X install` 定制的，混进系统包管理器会破坏回溯。
+ */
+const PKG_MANAGER_INSTALL =
+	/\b(?:pipx|uvx?|poetry|conda|micromamba|cargo|go|gem|bundle|nuget|dotnet|winget|choco|scoop)\s+(?:install|add|tool\s+install|pip\s+install|get)\b|\buvx\b|\bbunx\b|\bbun\s+x\b/i;
+/**
+ * 发布/凭据/全局 shim/改包配置：不「装依赖」，但同样让子任务越权改写包状态——
+ * `npm publish` 把半成品发出去、`npm token create` 复制凭据、`npm config set registry` 把后续安装带去别处。
+ * 理由文案与安装类分开（SANDBOX_RELEASE_MUTATION_REASON，§7 文案权威在 contract.ts）。
+ * 末尾用 (?![-\w]) 而不是 \b：`npm run publish-docs` 是在跑脚本（run 在前，本就不匹配），
+ * 但要防 `npm publishevil` 这种子串误命中。config 只拦 `set|delete`（含 del/rm 简写）——真正写配置的；
+ * 只读的 `get`/`list` 与本地窗口操作的 `edit` 放行。`version` 也不在表里：它只改本地 package.json/打
+ * git tag，不发网络、不动远端；写它的危险面归路径/依赖树闸门管。`init` 维持整词拦截：
+ * `npm init`/`yarn init`（含 `-y` 形式）写 package.json，属改包状态类。 */
+const RELEASE_MUTATION =
+	/(?:^|[\s;&|(`])(?:npm|pnpm|yarn|bun)\s+(?:(?:-{1,2}[a-z0-9][a-z0-9-]*(?:=[^\s]+)?)(?:\s+\S+)?\s+)*(?:publish|unpublish|deprecate|dist-tag|token|login|logout|owner|access|create|init|config\s+(?:set|unset|delete|del|rm|add))(?![-\w])/i;
+/** corepack 改的是全局 node shim（enable/install/use），worker 里没有正当代用法 */
+const COREPACK_MUTATION = /(?:^|[\s;&|(`])corepack\s+(?:enable|prepare|install|use|disable|set)\b/i;
+/** `npm audit fix` 会真改依赖树（先因安装句不匹配而溜过）；audit 本身只读，继续放行 */
+const AUDIT_FIX = /(?:^|[\s;&|(`])(?:npm|pnpm|yarn)\s+(?:(?:-{1,2}[a-z0-9][a-z0-9-]*(?:=[^\s]+)?)(?:\s+\S+)?\s+)*audit\s+(?:--?[a-z-]+\s+)*fix(?![-\w])/i;
+/** 二章 A：安装否决表——checkCommand 开头的平铺 OR 收敛成单点 some 判定；任一命中都回 SANDBOX_INSTALL_REASON */
+const INSTALL_BLOCKERS: RegExp[] = [
+	INSTALL_PATTERN, // node 四件套
+	AUDIT_FIX, // audit fix 会改依赖树
+	REMOTE_EXEC_PATTERN, // npx 下载远端包形态
+	PIP_PATTERN, // pip install
+	PKG_MANAGER_INSTALL, // 非 node 包管理器安装类动词 + uvx/bunx/bun x 下载执行形态
+];
+/** 发布/凭据/全局 shim 类否决表，理由单独（不是“装依赖”） */
+const RELEASE_BLOCKERS: RegExp[] = [RELEASE_MUTATION, COREPACK_MUTATION];
+
+/**
+ * 二章 B（与第一章 B 合并实现）：两段式下载执行，只对 checkCommand 的 worker 写模式生效。
+ * 1) 下载 cmdlet（iwr/invoke-webrequest/curl/wget/certutil）带 URL 协议且后面跟 `;`/`&`/`|` 分隔符（下载段后还有执行段）；
+ * 2) `iex` / `invoke-expression`（含管道喂入）；
+ * 3) `Start-Process` 带执行类标志：-File/-Path 直接执行文件；-ArgumentList/-Arguments 携带参数执行
+ *    （如 `Start-Process choco -ArgumentList 'install','foo'`——install 动词隔着 -ArgumentList，安装否决表够不到它）。
+ * 不动 READONLY_FIRST_TOKENS：iwr/curl/Start-* 本就不在只读首 token 白名单里，explorer 侧由 :389 白名单天然拦死。
+ */
+const DOWNLOAD_EXEC_PATTERN =
+	/\b(?:iwr|invoke-webrequest|curl|wget|certutil)\b[^;&|]*\b(?:https?:|\/\/)[^;&|]*[;&|]|\|?\s*(?:iex|invoke-expression)\b|\bstart-process\b[^;&|]*\s-(?:file|path|argumentlist|arguments)/i;
+/** 两段式下载执行：拒绝理由文案统一在 contract.ts（§7 三条同格式） */
+
+/**
+ * 章 C：interop 逃逸面（仅 worker 写模式）。
+ *
+ * 上面所有闸门都有一个共同前提：活是在**这个**进程里干的。而 worker 可以把活外包出去：
+ * `powershell.exe -c ...` / `wsl -e ...` / `cmd /c ...` 起来的是原生 Windows 进程，它看的是
+ * 真实的 C:\ 与 E:\，写的是 Windows 盘——路径闸、允许根、Node permission model 对它全部无效。
+ * 实质上是「叫个人来帮你绕过宿管」，这也是 bwrap 那套命名空间在这里失效的同一个原因。
+ *
+ * 所以判断依据不是「字符串里有没有这个词」（会被引号、路径、别名 `iex` 绕过），
+ * 而是「这条命令要启动哪个程序」：取每段首 token，规范化成程序名后看它在不在名单里；
+ * 首 token 是启动器（start/saps/&/iex…）时，再看它后面第一个非标志 token。
+ */
+const INTEROP_PROGRAMS = new Set([
+	"wsl",
+	"powershell",
+	"pwsh",
+	"cmd",
+	"mshta",
+	"rundll32",
+	"regsvr32",
+	"bitsadmin",
+	"certutil",
+	// 解释器：`python x.py` 拉起的进程完全在 Node permission model 之外（`--allow-child-process`
+	// 是必需的），而路径扫描只看得见命令串里写死的路径——脚本文件里的越界路径静态不可见。
+	// node 不列在这里：它继承 NODE_OPTIONS，仍受 fs 写白名单约束（`node -e` 另由 INLINE_EVAL 拦）。
+	"python",
+	"python3",
+	"pythonw",
+	"py",
+]);
+
+/** 启动器：它们本身不读盘，但能把任意程序拉起来——命中后要往后再看一个 token */
+const LAUNCHER_TOKENS = new Set(["start", "start-process", "saps", "&", "iex", "invoke-expression"]);
+
+/** token → 程序名：去包裹的引号/括号 → 取路径末段 → 去`.exe` → 小写 */
+function programName(raw: string): string {
+	const unquoted = raw.replace(/^["'`([]+/, "").replace(/["'`)\],]+$/, "");
+	const base = unquoted.split(/[\\/]/).pop() ?? unquoted;
+	return base.replace(/\.exe$/i, "").toLowerCase();
+}
+
+/** 命令段首要启动的程序落在 interop 名单里时返回该程序名；undefined = 不涉及。
+ * 只看命令段首：`rg powershell` 这种把词当参数用的不该拦。 */
+export function interopProgram(command: string): string | undefined {
+	for (const segment of command.split(/[;\n|]+|&&|\|\|/)) {
+		const tokens = segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+		// 段首允许以 `&`（PowerShell 调用运算符）开头：`& "C:\Windows\System32\wsl.exe" -e id`
+		let i = 0;
+		while (i < tokens.length && (tokens[i] === "&" || tokens[i] === ";")) i++;
+		if (i >= tokens.length) continue;
+		const head = programName(tokens[i] as string);
+		if (INTEROP_PROGRAMS.has(head)) return head;
+		if (!LAUNCHER_TOKENS.has(head)) continue;
+		// 启动器：往后找第一个非标志 token，当它就是要被启动的程序
+		for (let j = i + 1; j < tokens.length; j++) {
+			const token = tokens[j] as string;
+			if (/^-{1,2}[A-Za-z]/.test(token)) continue;
+			// `iex "powershell -c ..."`：引号里还有一整条命令，取它自己的首词
+			const inner = token.replace(/^["']|["']$/g, "");
+			const first = inner.match(/\S+/)?.[0] ?? inner;
+			const name = programName(first);
+			return INTEROP_PROGRAMS.has(name) ? name : undefined;
+		}
+	}
+	return undefined;
+}
+
+interface Roots {
+	/** 小写、realpath 之后的允许根 */
+	list: string[];
+	/** 给人看的原始根 */
+	display: string[];
+}
+
+function realOrAncestor(target: string): string {
+	try {
+		return realpathSync.native(target);
+	} catch {
+		/* 不存在：往上找到第一个存在的祖先，再把剩余段拼回去 */
+	}
+	let current = resolve(target);
+	const rest: string[] = [];
+	for (let depth = 0; depth < 32; depth++) {
+		const parent = dirname(current);
+		if (parent === current) break;
+		rest.unshift(basename(current));
+		current = parent;
+		try {
+			return join(realpathSync.native(current), ...rest);
+		} catch {
+			continue;
+		}
+	}
+	return resolve(target);
+}
+
+export function allowedRoots(env: NodeJS.ProcessEnv = process.env): Roots {
+	const raw = [env.SUBAGENT_WORKTREE, env.SUBAGENT_TASK_DIR].filter((v): v is string => v !== undefined && v.length > 0);
+	const list = raw.map((root) => pathKey(realOrAncestor(root)));
+	return { list, display: raw };
+}
+
+/** 允许根判定：真实路径（含符号链接解析）落在任一允许根内；read 模式全局放开（不拼 cwd、不越界比较） */
+export function checkPath(
+	input: string,
+	cwd: string,
+	roots: Roots,
+	mode: "read" | "write" = "write",
+): { ok: true; path: string } | { ok: false; path: string } {
+	if (mode === "read") return { ok: true, path: input };
+	let absolute: string;
+	try {
+		absolute = toolPath(input, cwd);
+	} catch {
+		return { ok: false, path: String(input) };
+	}
+	const key = pathKey(realOrAncestor(absolute));
+	if (forbiddenPath(key, "write", roots) ?? forbiddenPath(absolute, "write", roots)) return { ok: false, path: absolute };
+	const ok = roots.list.some((root) => inside(key, root));
+	return ok ? { ok: true, path: absolute } : { ok: false, path: absolute };
+}
+
+/** 从命令串里挑出可能指向外部的路径候选；`$env:XXX` 先展开 */
+/** node_modules（主仓库 junction）与 .git/（与主仓库共用 gitdir）哪怕落在允许根内也不许写；
+ * 读放行（reviewer 要读 .git/subagents 里的 diff，模型要读 node_modules 里的 .d.ts） */
+const NODE_MODULES_SEGMENT = /(^|[\\/])node_modules([\\/]|$)/i;
+const GIT_DIR_SEGMENT = /(^|[\\/])\.git([\\/]|$)/i;
+
+/**
+ * 去掉匹配到的允许根前缀。
+ * 关键：worker 的 worktree 存放在 `<repo>/.git/subagents/<session>/tasks/<id>/worktree`，
+ * 不剔前缀的话 `.git` 规则会把整个 worktree 内的**每一次写入**全部误杀（实测 2-bf21：连相对路径 `probe/f.txt` 都被拒，
+ * 模型只能绕道 powershell）。剔掉后 `worktree/.git/…` 仍被拦 —— 那才是真正与主仓库共用的 gitdir。
+ */
+function stripRoot(path: string, roots?: Roots): string {
+	if (!roots) return path;
+	// 分隔符归一后再比：模型写绝对路径时常用正斜杠，而 roots.list 是 pathKey 出来的反斜杠，
+	// 直接前缀比较会剔不掉根，导致允许根里带 `.git` 段的 worktree 全被当成碰 .git 拒掉。
+	const slashed = (value: string): string => value.replace(/\\/g, "/");
+	const low = slashed(process.platform === "win32" ? path.toLowerCase() : path);
+	for (const root of roots.list) {
+		const base = slashed(root);
+		if (low === base) return "";
+		if (low.startsWith(`${base}/`)) return path.slice(base.length + 1);
+	}
+	return path;
+}
+
+/** 返回拒绝理由；undefined = 允许。node_modules 与 .git 只拦写：读放行（node_modules 看 .d.ts；
+ * reviewer 的任务 diff 住在 .git/subagents/<session>/tasks/<id> 里，必须能读），写仍拒绝 */
+export function forbiddenPath(path: string, mode: "read" | "write" = "write", roots?: Roots): string | undefined {
+	const subject = stripRoot(path, roots);
+	if (NODE_MODULES_SEGMENT.test(subject)) {
+		if (mode === "read") return undefined;
+		return SANDBOX_NODE_MODULES_REASON;
+	}
+	if (GIT_DIR_SEGMENT.test(subject)) {
+		if (mode === "read") return undefined;
+		return SANDBOX_GIT_DIR_REASON;
+	}
+	return undefined;
+}
+
+/** git 写操作一律交给主代理；只读的 status/diff/log/show 放行。
+ *
+ * 判定按**子命令位**上的 token（`gitSubcommand`），不按整句里出现的词。早先这里是整句正则
+ * `\bgit\b[^|;&\n]*\s(commit|push|…)\b`：词只要出现在参数里就算写，于是 `git diff config.ts`、
+ * `git log --grep push` 都被误杀。`branch|tag|stash|worktree` 这些读写成对出现的子命令仍按写拦
+ * （`git branch -a` 也命中），只读模式下由白名单逐子命令放行查询形态时显式跳过（opts.gitWrite）。
+ *
+ * `config` 单列进表：`git config core.hooksPath <我自己的目录>` 只是改一行配置，但 hooks 路径一改，
+ * 此后**共享 repo**里任何 git 操作都会执行我写进自己 worktree 的钩子脚本
+ * （`.git/` 本体写不了，但“改配置指向别处”绕过了那条规则）。 */
+const GIT_WRITE_SUBCOMMANDS = new Set([
+	"commit", "push", "pull", "fetch", "rebase", "merge", "cherry-pick", "revert",
+	"reset", "checkout", "switch", "branch", "clean", "stash", "tag", "init", "clone",
+	"submodule", "update-ref", "prune", "gc", "filter-branch", "filter-repo", "worktree", "notes",
+	// 结构性检查补进来的写类子命令（整句正则版没收）
+	"config", "add", "rm", "restore", "symbolic-ref", "apply", "am", "replace",
+	"commit-tree", "hash-object", "fast-import", "sparse-checkout", "reflog",
+]);
+
+/** 取一段命令里 `git` 的子命令：跳过 `-C <p>` / `-c <k=v>` / `--git-dir=…` 这类全局选项后
+ * 的首个非选项 token。段里没有 git 返回 undefined。
+ * 不走正则：`git -C E:\repo log` 的子命令是 log，不是 -C。 */
+function gitSubcommand(segment: string): string | undefined {
+	const tokens = segment.trim().split(/\s+/).filter(Boolean);
+	// 不能只认字面 "git"：`git.exe`、`C:\...\git.exe` 也得算（programName 去路径、去 .exe、转小写）
+	let i = tokens.findIndex((t) => programName(t) === "git");
+	if (i < 0) return undefined;
+	for (i++; i < tokens.length; ) {
+		const raw = (tokens[i] as string).replace(/^['"]+|['"]+$/g, "");
+		if (!raw.startsWith("-")) return raw.toLowerCase();
+		// 带值全局选项吃掉下一个 token（`-C x`）；`-C=x` / `--git-dir=x` 已自带值，只跳自己
+		const takesArg = /^(-C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)$/.test(raw);
+		i += takesArg ? 2 : 1;
+	}
+	return undefined;
+}
+
+/** 这一段里的 git 是不是写类子命令。
+ * `-c alias.x=commit` 这种把写藏进别名的也算写：别名把子命令名换掉了，取到的 token 是别名本身，
+ * 解不出来就按写处理。 */
+function gitSegmentWrites(segment: string): boolean {
+	const sub = gitSubcommand(segment);
+	if (sub === undefined) return false;
+	if (GIT_WRITE_SUBCOMMANDS.has(sub)) return true;
+	return /(?:^|\s)-c\s+["']?alias\.[^\s"']+=/i.test(segment);
+}
+
+/** 整条命令（多段）里有没有 git 写操作 */
+function gitWrites(command: string): boolean {
+	return command.split(/[;\n|]+|&&|\|\|/).some(gitSegmentWrites);
+}
+
+/** git 全局选项里带的仓库路径（`-C <p>`、`--work-tree <p>`、`--git-dir=<p>`）：
+ * 它们决定“这条命令在哪个仓库干活”，必须和普通路径候选一样过越界检查——
+ * 相对写法（`-C ..\..`）不会被 PATH_LIKE 当候选，靠这一步补上。 */
+function gitGlobalPathArgs(command: string): string[] {
+	const out: string[] = [];
+	for (const segment of command.split(/[;\n|]+|&&|\|\|/)) {
+		const tokens = segment.trim().split(/\s+/).filter(Boolean);
+		const at = tokens.findIndex((t) => programName(t) === "git");
+		if (at < 0) continue;
+		for (let i = at + 1; i < tokens.length; i++) {
+			const raw = (tokens[i] as string).replace(/^['"]+|['"]+$/g, "");
+			if (!raw.startsWith("-")) break; // 到子命令为止，后面都是仓库内参数
+			const eq = raw.indexOf("=");
+			const name = eq >= 0 ? raw.slice(0, eq) : raw;
+			// 其余带值全局选项只跳过，不是仓库路径
+			if (/^(-c|--config-env|--namespace|--super-prefix)$/.test(name)) {
+				if (eq < 0) i++;
+				continue;
+			}
+			if (!/^(-C|--work-tree|--git-dir)$/.test(name)) continue;
+			const value = eq >= 0 ? raw.slice(eq + 1) : tokens[i + 1];
+			if (value === undefined) continue;
+			out.push(value.replace(/^['"]+|['"]+$/g, ""));
+			if (eq < 0) i++;
+		}
+	}
+	return out;
+}
+
+/** 只有写盘类 cmdlet 与重定向算“写”；type / Get-Content / node 跑测试都算“读”。
+ * 名字无歧义的写 cmdlet 与 cmd 动词直接进正则；`sc`/`ac`/`si`/`ri` 这类两字母别名只认
+ * 命令位（见 WRITE_VERBS_AT_HEAD），否则 `rg "ri"` 也会被判成写。 */
+const WRITE_CMD =
+	/(\bSet-Content\b|\bAdd-Content\b|\bClear-Content\b|\bOut-File\b|\bNew-Item\b|\bRemove-Item\b|\bCopy-Item\b|\bMove-Item\b|\bRename-Item\b|\bTee-Object\b|\bSet-Item\b|\bSet-ItemProperty\b|\bExport-Clixml\b|\bExport-Csv\b|\bExpand-Archive\b|\bCompress-Archive\b|\bcopy\b|\bxcopy\b|\brobocopy\b|\bmklink\b|\brm\b|\bcp\b|\bmv\b|\bmove\b|\bren\b|\btouch\b|\bmkdir\b|\bdel\b|\berase\b|\bunzip\b)/i;
+
+/**
+ * 命令位上的写动词与别名。
+ *
+ * 为什么必须有这张表：下面 B1/B2 段的豁免是「没有写意图 ⇒ 受保护树按读放行」，而写意图原先只看
+ * WRITE_CMD（`\bCopy-Item\b` 这类全名）。漏认一个 `copy`，`copy x.js …\releases\<ver>\node_modules\y.js`
+ * 就成了「读命令」，豁免直接把闸门反转成放行。
+ *
+ * 只认每段首个 token（含 PowerShell `&` 调用运算符之后那一个），所以 `rg "copy" .` 这种把词当参数的读命令
+ * 不会被当成写：判错方向的代价不对称——漏认是洞，多认只是读受保护树时被拒。
+ */
+const WRITE_VERBS_AT_HEAD = new Set([
+	"set-content", "add-content", "clear-content", "out-file", "new-item", "remove-item",
+	"copy-item", "move-item", "rename-item", "tee-object", "set-item", "set-itemproperty",
+	"export-clixml", "export-csv", "expand-archive", "compress-archive", "install-module", "save-module",
+	// PowerShell 别名
+	"copy", "cpi", "move", "mi", "ren", "rni", "ni", "sc", "ac", "si", "sp", "ri",
+	"rm", "del", "erase", "rd", "rmdir", "md", "mkdir", "cp", "mv", "tee", "touch", "unzip",
+	// cmd.exe 动词
+	"xcopy", "robocopy", "mklink",
+]);
+
+/** 任一段的命令位是不是写动词（`& copy a b` 这种调用运算符后面也算） */
+function headWriteVerb(command: string): boolean {
+	for (const segment of command.split(/[;\n|]+|&&|\|\|/)) {
+		const tokens = segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+		let i = 0;
+		while (i < tokens.length && (tokens[i] === "&" || tokens[i] === "}")) i++;
+		const head = programName(tokens[i] ?? "");
+		if (head !== "" && WRITE_VERBS_AT_HEAD.has(head)) return true;
+	}
+	return false;
+}
+const REDIRECT = />{1,2}\s*[^\s&|]/;
+/** 写类 cmdlet / 重定向点到 node_modules（还处理相对路径，例如 `.\\node_modules\\x`） */
+const NODE_MODULES_WRITE = new RegExp(
+	`(${WRITE_CMD.source.replace(/^\/|\/i$/g, "")})[^|;&\\n]*node_modules|>{1,2}\\s*[^\\s&|]*node_modules`,
+	"i",
+);
+
+export function commandPaths(command: string, env: NodeJS.ProcessEnv = process.env): string[] {
+	const expanded = command.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, name: string) => {
+		const value = env[name] ?? env[name.toUpperCase()];
+		return value === undefined ? whole : value;
+	});
+	const tokens: string[] = [];
+	for (const raw of expanded.split(/\s+/)) {
+		const token = raw.replace(/^["'`(\[]+/, "").replace(/["'`)\]},;]+$/, "");
+		if (!token) continue;
+		// 纯斜杠（`//`、`/`、`///`）不是路径，是 JS 注释/空段：不当作候选
+		if (/^\/+$/.test(token)) continue;
+		if (/^[A-Za-z]:[\\/]/.test(token) || /^\\\\/.test(token) || token.startsWith("~") || /^\/[^\s]/.test(token)) {
+			tokens.push(token);
+		}
+	}
+	return tokens;
+}
+
+/** B1 写动词/重定向：命中即视为“写意图”——重定向 + tee + sed -i + node fs 写方法（尽力而为；
+ * npm i/install 不需要列进来：上游 INSTALL 黑名单已先行否决并保留原 reason） */
+const RUNTIME_WRITE_INTENT = new RegExp(
+	`(?:${WRITE_CMD.source.replace(/^\/|\/i$/g, "")}|${REDIRECT.source}|\\btee\\b|\\bsd\\s+-i\\b|\\bwriteFile\\w*|\\bappendFile\\w*|\\bunlink\\w*|\\bcreateWriteStream\\b|\\brmSync\\b|\\bcpSync\\b|\\brenameSync\\b|\\bcopyFile\\w*)`,
+	"i",
+);
+
+/** Windows cmdlet 式标志位（/deny、/remove:d、/s）：commandPaths 会把它们误读成 POSIX 绝对路径；
+ * 无写意图时不按越界拦（带内层斜杠的 /etc/hosts 仍是路径，不受影响） */
+const FLAG_LIKE = /^\/[A-Za-z0-9:.-]+$/;
+
+/** 内联代码式调用：`node -e`、`python -c`、`tsx -e`……命令串里的代码不能用分词器当路径解析
+ * （实测误拦：JS 里的 `// 注释` 被读成路径 `//`，`wt+'/x.txt'` 被读成 `E:\x.txt` 越界） */
+const INLINE_EVAL = /\b(?:node(?:js)?|python(?:[0-9.]+)?|tsx|ts-node)\b[^|;&\n]*?\s(?:-e|--eval|-p|--print|-c)\b/;
+
+/** 命令串里的路径形候选：盘符 / UNC / ~ / POSIX 绝对，遇引号、空白、shell 运算符即止 */
+const PATH_LIKE =
+	/[A-Za-z]:[\\/][^\s"'`;|&()<>*]+|\\\\[^\s"'`;|&()<>*]+|~[\\/][^\s"'`;|&()<>*]*|(?<![\w./\\-])\/[^\s"'`;|&()<>*]+/g;
+
+/**
+ * B1 引号段赋值展开（一次即可）：`$env:XXX` 按 env 展开，再把 `$d='…'` / `$d="…"` 的赋值值
+ * 回填 `$d` / `${d}`——覆盖 `$d='…'; Set-Content "$d\x"` 这类拼接。
+ */
+function expandShellVars(command: string, env: NodeJS.ProcessEnv): string {
+	let out = command.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, name: string) => {
+		const value = env[name] ?? env[name.toUpperCase()];
+		return value === undefined ? whole : value;
+	});
+	const assigned = new Map<string, string>();
+	for (const m of out.matchAll(/(?:^|[\s;])\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(["'])([^"']*)\2/g)) {
+		if (m[1] && !assigned.has(m[1])) assigned.set(m[1], m[3] ?? "");
+	}
+	if (assigned.size > 0) {
+		out = out.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (whole, name: string) => assigned.get(name) ?? whole);
+	}
+	return out;
+}
+
+/** B1/B2 受保护根（pathKey 形）：依赖树（resolveDepsDir）+ 安装根下的 releases/ 与 runtime/node_modules/。
+ * 安装根：能解析出依赖树时从 `<根>/releases/<版本>/node_modules` 上推三级，否则 dirname(dirname(execPath))。 */
+function runtimeProtectedKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+	const deps = resolveDepsDir(env, process.execPath);
+	const installRoot = deps ? dirname(dirname(dirname(deps))) : dirname(dirname(process.execPath));
+	const keys = new Set<string>([pathKey(join(installRoot, "releases")), pathKey(join(installRoot, "runtime", "node_modules"))]);
+	if (deps) keys.add(pathKey(deps));
+	return [...keys];
+}
+
+/**
+ * 相对写法候选：`..\..\..\x`、`./probe/f.txt`、`..` 这类。
+ *
+ * commandPaths 只收绝对形（盘符/UNC/~/POSIX 绝对），于是「从 worktree 回主仓库」只要写 `..\..`——
+ * 一个候选都产生不了，越界检查完全没生效（而文件头声明要防的头号场景正是写主仓库）。
+ * 这里把「含分隔符或以 .. 开头」的 token 收进来，交给 checkPath 按 cwd（= 沙箱基准）解析后比较。
+ * 处理不了的一律跳过：变量、通配符、重定向、URL、标志位。
+ */
+function relativePathCandidates(command: string, env: NodeJS.ProcessEnv): string[] {
+	const out: string[] = [];
+	for (const raw of expandShellVars(command, env).split(/\s+/)) {
+		const token = raw.replace(/^["'`(\[]+/, "").replace(/["'`)\]},;]+$/, "");
+		if (!token || token.startsWith("-")) continue;
+		// 绝对形由 commandPaths 负责；这里只管会落到 cwd 上的写法
+		if (/^[A-Za-z]:[\\/]|^\\\\|^~|^\/[^\s]/.test(token)) continue;
+		if (/[$*?%^<>]/.test(token) || token.includes("://")) continue;
+		if (!/[\\/]|^\.{1,2}$/.test(token)) continue;
+		out.push(token);
+	}
+	return out;
+}
+
+/** B1 路径候选：现有 commandPaths（token 形）∪ 原文与展开后命令串里的路径形片段 */
+function pathCandidates(command: string, env: NodeJS.ProcessEnv): string[] {
+	const out = new Set<string>(commandPaths(command, env));
+	for (const source of [command, expandShellVars(command, env)]) {
+		for (const m of source.matchAll(PATH_LIKE)) out.add(m[0]);
+	}
+	return [...out];
+}
+
+export function checkCommand(
+	command: string,
+	cwd: string,
+	roots: Roots,
+	/** "read"（只读 shell 白名单已逐命令校验后）：路径候选全局放行，越界不拦；"write"（worker 默认）：越界照拦 */
+	mode: "read" | "write" = "write",
+	env: NodeJS.ProcessEnv = process.env,
+	/** `gitWrite: false` 跳过 git 写类子命令拦截：只读白名单（checkReadonlyCommand）已逐子命令校验 git，
+	 * 放行的查询命令（`git branch -a --list`、`git tag -l`……）不该被旧文案误拦；默认 undefined ⇒ 拦截照常生效，worker 行为不变 */
+	opts: { gitWrite?: boolean } = {},
+): { ok: true } | { ok: false; reason: string } {
+	// 二章 A：安装否决表驱动的单点判定（INSTALL_BLOCKERS，平铺 OR 已收敛）；任一命中回同一句 SANDBOX_INSTALL_REASON
+	if (INSTALL_BLOCKERS.some((pattern) => pattern.test(command))) {
+		return {
+			ok: false,
+			reason: SANDBOX_INSTALL_REASON,
+		};
+	}
+	// 发布/凭据/全局 shim：同样是包状态越权，文案单独，別让模型看成“装个依赖就行”
+	if (RELEASE_BLOCKERS.some((pattern) => pattern.test(command))) {
+		return {
+			ok: false,
+			reason: SANDBOX_RELEASE_MUTATION_REASON,
+		};
+	}
+	// 章 C：interop 逃逸面——首 token 是要启动 interop 程序即拒，仅 worker 写模式
+	//（只读壳的首 token 白名单本就不收 wsl/cmd/powershell，explorer 侧不靠这条）
+	if (mode === "write") {
+		const escaped = interopProgram(command);
+		if (escaped !== undefined) return { ok: false, reason: sandboxInteropText(escaped) };
+	}
+	// 二章 B：两段式下载执行，仅 worker 写模式（只读壳里 iwr/curl/Start-* 由首 token 白名单拦死，此闸不作用于 read 模式）
+	if (mode === "write" && DOWNLOAD_EXEC_PATTERN.test(command)) {
+		return {
+			ok: false,
+			reason: SANDBOX_DOWNLOAD_EXEC_REASON,
+		};
+	}
+	if (opts.gitWrite !== false && gitWrites(command)) {
+		return {
+			ok: false,
+			reason: SANDBOX_GIT_WRITE_REASON,
+		};
+	}
+	// 只有写盘类 cmdlet 与重定向才命中 node_modules 黑名单（写命令提 node_modules 一律拒）
+	const commandWrites = headWriteVerb(command) || WRITE_CMD.test(command) || REDIRECT.test(command);
+	if (commandWrites && NODE_MODULES_WRITE.test(command)) return { ok: false, reason: SANDBOX_NODE_MODULES_REASON };
+	// B1/B2：运行时安装树（releases/<版本>/、runtime/node_modules/ 与依赖树）只读。
+	// 写意图 + 受保护根路径命中 ⇒ 拒绝；只读命令（cat / Get-* / 读型 node -e）与 icacls 权限操作
+	//（/deny、/remove:d 等）不含写动词，天然豁免。安装黑名单已在上面先行否决。
+	const protectedKeys = runtimeProtectedKeys(env);
+	const writeIntent = headWriteVerb(command) || RUNTIME_WRITE_INTENT.test(command);
+	if (mode === "write" && writeIntent && protectedKeys.length > 0) {
+		for (const candidate of pathCandidates(command, env)) {
+			if (protectedKeys.some((key) => inside(candidate, key))) {
+				return { ok: false, reason: sandboxRuntimeWriteText(candidate) };
+			}
+		}
+	}
+	// 内联代码（node -e / python -c）：一律拒。代码串里的路径不能用分词器判定，原本交给子进程自己的
+	// permission model 在运行时拦；但 `--allow-child-process` 是授予过的（rpc.ts：不给它 worker 里
+	// powershell/node 子进程全部 spawn 失败），`node -e "child_process.execSync('powershell …')"`
+	// 拉起的原生进程根本不在 permission model 里。与其留一个“看起来已处理”的通用后门，不如不要代码串。
+	if (mode === "write" && INLINE_EVAL.test(command)) return { ok: false, reason: sandboxInlineEvalText(command) };
+	// git 全局选项里的仓库路径同样过越界检查（相对写法 `-C ..\..` 不进 PATH_LIKE）
+	if (mode === "write") {
+		for (const target of gitGlobalPathArgs(command)) {
+			if (!checkPath(target, cwd, roots, "write").ok) {
+				return { ok: false, reason: sandboxOutsideRootsText(target, roots.display) };
+			}
+		}
+	}
+	// 路径候选逐个过 checkPath：write 模式做越界比较，read 模式全局放开（整条命令串的 .git 提及拦截已移除）。
+	// 绝对形与相对形都要过：只判绝对形时 `cd ..\..; Set-Content repo/x.txt` 一路畅通。
+	// 再加 pathCandidates（原串与展开串里的 PATH_LIKE 路径形片段）：`= 粘连` 的绝对路径
+	//（`--out=E:\evil\x`）既不被 commandPaths 的分词器收（token 不是路径开头），也不含分隔符前的相对形，
+	// 只有全文 PATH_LIKE 扫描看得见。三者取并集去重；B2 豁免与旧行为不变。
+	const outOfBoundsCandidates = new Set<string>([...pathCandidates(command, env), ...relativePathCandidates(command, env)]);
+	for (const candidate of outOfBoundsCandidates) {
+		const result = checkPath(candidate, cwd, roots, mode);
+		if (!result.ok) {
+			// B2 豁免：无写意图时，运行时安装树路径与 cmdlet 标志位（/deny、/remove:d）按读放行，不按越界拒
+			if (mode === "write" && !writeIntent && (protectedKeys.some((key) => inside(candidate, key)) || FLAG_LIKE.test(candidate))) continue;
+			return {
+				ok: false,
+				reason: sandboxOutsideRootsText(candidate, roots.display),
+			};
+		}
+	}
+	return { ok: true };
+}
+
+/** 首 token 白名单（小写）。不在表里一律拒绝——包括 pwsh/powershell/cmd/bash/python 等 shell 解释器（防嵌套绕过） */
+const READONLY_FIRST_TOKENS = new Set([
+	"git",
+	"rg",
+	"ls", "dir", "get-childitem", "get-content", "select-string", "findstr", "get-command",
+	"get-location", "test-path", "resolve-path",
+	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
+	"cd", "set-location", "sl", "push-location", "pop-location",
+	// 只读管道尾段 cmdlet（task-14 缺口：`Get-ChildItem … | Select-Object -First 30` 实测被拒）。
+	// 逐段白名单下它们必须进表：参数全是字符串/数值/开关（-First、-Property、-Width…），
+	// 不求值脚本块、不执行任意代码，安全
+	"select-object", "sort-object", "format-table", "format-list", "measure-object", "out-string", "out-null", "get-member", "convertto-json", "convertfrom-json",
+	// 边界：Where-Object / ForEach-Object 绝不能加进这张表——它们的 { … } 脚本块会被 PowerShell
+	// 真实求值，块内可调用 Remove-Item / Set-Content 等写命令，加白等于给只读闸开洞（逐段判定
+	// 只看每段首 token，块内内容不可见，故按首 token 一律拒）。别名（where = Where-Object）与
+	// 全称一样会执行脚本块，一律不进表——小写别名曾漏网，实测 `Get-ChildItem | where { Remove-Item … }`
+	// 被放行，已删
+	"node", "npm", "tsc",
+]);
+
+/** git 全局选项：子命令校验前先剥离。`-C <path>` 吃掉后一路径参数（`git -C E:\repo log` 这类仓外查询的写法，
+ * 实测 explorer 只能逐文件 read 超时）；其余四个都是无参布尔开关。剥离后仍走子命令 + 写类标志校验，
+ * `-c`/`--config`、`-o`/`--output` 等写意图由前扫先拦，不进剥离表。 */
+const GIT_GLOBAL_OPTIONS: { flags: string[]; withArg: boolean }[] = [
+	{ flags: ["-C", "--work-tree"], withArg: true },
+	{ flags: ["--no-pager"], withArg: false },
+	{ flags: ["--paginate"], withArg: false },
+	{ flags: ["--no-optional-locks"], withArg: false },
+	{ flags: ["--literal-pathspecs"], withArg: false },
+];
+
+function stripGitGlobalOptions(args: string[]): string[] {
+	let i = 0;
+	for (; i < args.length; ) {
+		const raw = args[i].replace(/^['"']+|['"']+$/g, "").toLowerCase();
+		const opt = GIT_GLOBAL_OPTIONS.find((o) => o.flags.some((f) => f.toLowerCase() === raw));
+		if (!opt) break;
+		i += opt.withArg ? 2 : 1; // 带参选项吃掉后一路径；无参开关只跳自己
+	}
+	return args.slice(i);
+}
+
+/** git 只读子命令；branch/tag/remote/worktree/stash 再校验第三 token（两段式组合） */
+const GIT_READONLY_SUBCOMMANDS = new Set([
+	"status", "log", "show", "diff", "grep", "ls-files", "ls-tree", "rev-parse",
+	"cat-file", "blame", "describe", "shortlog",
+	"branch", "tag", "remote", "worktree", "stash",
+]);
+const GIT_BRANCH_ARGS = new Set(["", "-a", "--list", "-r", "--remotes"]);
+const GIT_TAG_ARGS = new Set(["", "-l", "--list"]);
+const GIT_REMOTE_ARGS = new Set(["-v", "--verbose"]);
+/**
+ * branch / tag 上「改 ref」的长标志：删、移、拷、强改、改上游。
+ * 只看第三个 token 不够——`git branch -a -d x` 的第三个是 -a，删分支的命令就这样过闸了。
+ */
+const GIT_REF_WRITE_LONG = new Set([
+	"--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream",
+	"--edit-description", "--track", "--no-track", "--create-reflog",
+]);
+/** 短标志还可能是簇起来的：`git branch -ad`、`git tag -ld`。d/D/m/M/c/C/f 都是改 ref 的。 */
+function gitRefWriteFlag(token: string): boolean {
+	const t = token.replace(/^['"]+|['"]+$/g, "");
+	if (GIT_REF_WRITE_LONG.has(t.toLowerCase())) return true;
+	return /^-[a-zA-Z]*[dDmMcCfF][a-zA-Z]*$/.test(t);
+}
+/** D4：重定向 / 命令替换 / 内联执行——“一条只读命令顺手写出一个文件”的经典口子 */
+const READONLY_REDIRECT = />{1,2}|<|\$\(|`/;
+/** PLAN §8：--output/--pre/--replace/--pre-glob 能藏写意图在只读命令里（rg 家族） */
+const READONLY_WRITE_FLAG = /^--(pre|pre-glob|replace|output)(=|$)/i;
+
+/** 单段判定：首 token 在表内 + git 子命令校验 + node/npm/tsc 的只读参数表 */
+function readonlySegmentAllowed(segment: string): boolean {
+	const tokens = segment.trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return true;
+	// PowerShell 调用运算符：`& rg …`
+	const i = tokens[0] === "&" ? 1 : 0;
+	// 剥首 token 的前导括号/引号：`(Get-Content x).Count` 这类子表达式包裹的只读调用放行——写命令照样拒
+	// （`(Remove-Item x)` 剥完是 remove-item，不在白名单；`$(` 与反引号在上方 READONLY_REDIRECT 已整条拦下）
+	const exe = (tokens[i] ?? "").replace(/^(?:['"]|\()*/g, "").replace(/['"]+$/, "").toLowerCase();
+	if (!READONLY_FIRST_TOKENS.has(exe)) return false;
+	for (const token of tokens.slice(i + 1)) {
+		if (READONLY_WRITE_FLAG.test(token)) return false;
+	}
+	if (exe === "git") {
+		// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
+		// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
+		// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）
+		if (tokens.slice(i + 1).some((t) => { const x = t.replace(/^['"']+|['"']+$/g, ""); return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output"; })) return false;
+		// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
+		// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
+		const args = tokens.slice(i + 1);
+		const tail = stripGitGlobalOptions(args);
+		const sub = (tail[0] ?? "").toLowerCase();
+		if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
+		const third = (tail[1] ?? "").toLowerCase();
+		// 除第三个 token 外，后面任何一个「改 ref」标志也要拦（`git branch -a -d x`）。
+		const refSafe = !tail.slice(1).some(gitRefWriteFlag);
+		switch (sub) {
+			case "branch": return refSafe && GIT_BRANCH_ARGS.has(third);
+			case "tag": return refSafe && GIT_TAG_ARGS.has(third);
+			case "remote": return GIT_REMOTE_ARGS.has(third);
+			case "worktree": return third === "list";
+			case "stash": return third === "list";
+			default: return true;
+		}
+	}
+	if (exe === "node") {
+		// 仅 `--version`/`-v`：`-e`/`-p`/`--eval`/`--print` 与任何脚本路径都拒
+		const args = tokens.slice(i + 1);
+		return args.length > 0 && args.every((t) => { const x = t.toLowerCase(); return x === "--version" || x === "-v"; });
+	}
+	if (exe === "npm") {
+		// 仅 `ls` / `--version`：install/ci/run/exec 拒
+		const t1 = (tokens[i + 1] ?? "").toLowerCase();
+		return tokens.length === i + 2 && (t1 === "ls" || t1 === "--version");
+	}
+	if (exe === "tsc") {
+		// 仅 `--version`：`-p`/`--build` 会写 .tsbuildinfo，拒
+		return tokens.length === i + 2 && tokens[i + 1] === "--version";
+	}
+	return true;
+}
+
+/** 引号感知切段：`|` / `;` / `&&` 在引号外照旧切段；引号内的这些字符不切（PowerShell 不会在引号内
+ * 执行它们，`Select-String -Pattern "a|b"` 是带分支的检索正则，不是管道）。
+ * - 双引号：下一个 `"` 闭合；双引号里的反引号转义不用处理——反引号整条命令在 READONLY_REDIRECT
+ *   （/>{1,2}|<|\$\(|`/）已被先行拒掉，走不到这里。
+ * - 单引号：`''` 是转义单引号（PowerShell 语义），不闭合；`"` 在单引号串里是普通字符。
+ * - 未闭合引号：返回 null，调用方整条拒（保守路径：未闭合之后不再切分任何运算符，不放过
+ *   后面可能被漏掉的真实管道命令）。
+ * 纯函数，不读 env、不读文件。
+ */
+export function splitReadonlySegments(command: string): string[] | null {
+	const segments: string[] = [];
+	let current = "";
+	let quote: '"' | "'" | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === '"') {
+			if (ch === '"') quote = undefined;
+			current += ch;
+		} else if (quote === "'") {
+			if (ch === "'") {
+				if (command[i + 1] === "'") {
+					current += "''"; // 转义对：吞掉，引号保持打开
+					i++;
+				} else {
+					quote = undefined;
+					current += ch;
+				}
+			} else {
+				current += ch;
+			}
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+			current += ch;
+		} else if (ch === ';' || ch === '|') {
+			segments.push(current);
+			current = "";
+		} else if (ch === "&" && command[i + 1] === "&") {
+			segments.push(current);
+			current = "";
+			i++;
+		} else {
+			current += ch;
+		}
+	}
+	if (quote !== undefined) return null; // 未闭合引号：保守拒
+	segments.push(current);
+	return segments;
+}
+
+/** 只读模式命令判定：含重定向/命令替换/反引号即拒；引号外按 | && ; 切段逐段判白名单（引号内的
+ * 这些字符不切，splitReadonlySegments）；引号未闭合整条拒（保守）。纯函数，不读 env、不读文件 */
+export function checkReadonlyCommand(command: string): { ok: true } | { ok: false; reason: string } {
+	if (READONLY_REDIRECT.test(command)) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
+	const segments = splitReadonlySegments(command);
+	if (segments === null) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
+	for (const segment of segments) {
+		if (!readonlySegmentAllowed(segment)) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
+	}
+	return { ok: true };
+}
+
+function writeAudit(taskDir: string | undefined, verdict: "ALLOW" | "BLOCK", tool: string, detail: string): void {
+	if (!taskDir) return;
+	try {
+		mkdirSync(taskDir, { recursive: true });
+		appendFileSync(join(taskDir, "paths.log"), `${new Date().toISOString()}\t${verdict}\t${tool}\t${detail.replace(/\s+/g, " ")}\n`, "utf8");
+	} catch {
+		/* 审计失败不影响任务 */
+	}
+}
+
+const pathOf = (input: unknown): string | undefined => {
+	if (!input || typeof input !== "object") return undefined;
+	const record = input as Record<string, unknown>;
+	// `target` 是 office-docx 的键名（它有意不叫 path：pi-lens 会把带 path 的外来写工具学成 mutation）。
+	const value = record.path ?? record.file_path ?? record.filePath ?? record.dir ?? record.target;
+	return value === undefined ? undefined : String(value);
+};
+
+/** 一次工具调用的读写模式：office-docx 看 `op`，其余按工具名。 */
+const pathModeOf = (toolName: string, input: unknown): "read" | "write" => {
+	if (WRITE_TOOLS.has(toolName)) return "write";
+	if (!OP_WRITE_TOOLS.has(toolName)) return "read";
+	const record = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+	return WRITE_OPS.has(String(record.op ?? "")) ? "write" : "read";
+};
+
+/** 要过闸的路径清单：主目标按 op 的读写模式；office-docx 的 `out_dir` 恒按写（render 往那里写 PNG）。 */
+const pathChecks = (toolName: string, input: unknown): Array<{ raw: string; mode: "read" | "write" }> => {
+	const checks: Array<{ raw: string; mode: "read" | "write" }> = [];
+	const raw = pathOf(input);
+	if (raw !== undefined) checks.push({ raw, mode: pathModeOf(toolName, input) });
+	if (OP_WRITE_TOOLS.has(toolName)) {
+		const record = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+		const outDir = record.out_dir;
+		if (typeof outDir === "string" && outDir.trim()) checks.push({ raw: outDir, mode: "write" });
+	}
+	return checks;
+};
+
+const commandOf = (input: unknown): string | undefined => {
+	if (!input || typeof input !== "object") return undefined;
+	const record = input as Record<string, unknown>;
+	const value = record.command ?? record.cmd ?? record.script;
+	return typeof value === "string" ? value : undefined;
+};
+
+export default function (pi: { on: (name: string, fn: (event: any, ctx: any) => unknown) => void }) {
+	const roots = allowedRoots();
+	const taskDir = process.env.SUBAGENT_TASK_DIR;
+	// PLAN §4.2：父侧在 spawn 处显式写 SUBAGENT_SHELL（继承的 SUBAGENT_ 键会被过滤）；缺省/其它值一律按 write
+	const readonlyShell = process.env.SUBAGENT_SHELL === "readonly";
+	// 相对路径要相对 **worktree** 解析：ctx.cwd 在子会话里可能是主仓库，拿它当基准会把 `probe/f.txt` 解析到仓根
+	const sandboxCwd = process.env.SUBAGENT_WORKTREE ?? "";
+
+	pi.on("tool_call", (event, ctx) => {
+		const toolName = String(event?.toolName ?? "?");
+		const input = event?.input;
+		if (roots.list.length === 0) {
+			if (readonlyShell) {
+				// 第二个洞：没有 SUBAGENT_TASK_DIR 派生的 reviewer 允许根为空，连要评审的 diff 都读不到——
+				// 读类工具（read/ls/grep/find）放行并记一条 ALLOW；写类（write/edit）与命令工具仍一律拒（PLAN §4.5：缺根 ≠ 沙箱失活）
+				if (PATH_TOOLS.has(toolName) && pathModeOf(toolName, input) === "read") {
+					writeAudit(taskDir, "ALLOW", toolName, "no allowed roots in env (read-only agent, read-class tool)");
+					return;
+				}
+				writeAudit(taskDir, "BLOCK", toolName, "no allowed roots in env (read-only agent)");
+				return { block: true, reason: SANDBOX_READONLY_SHELL_TEXT };
+			}
+			writeAudit(taskDir, "ALLOW", toolName, "no allowed roots in env (sandbox inert)");
+			return;
+		}
+
+		if (PATH_TOOLS.has(toolName)) {
+			const checks = pathChecks(toolName, input);
+			if (checks.length === 0) return;
+			// 写类按 write 模式判，读类按 read 模式全局放开；office-docx 一个工具两种模式，逐条路径分别判
+			for (const { raw, mode } of checks) {
+				const forbidden = forbiddenPath(raw, mode, roots);
+				if (forbidden) {
+					writeAudit(taskDir, "BLOCK", toolName, raw);
+					return { block: true, reason: forbidden };
+				}
+				const result = checkPath(raw, sandboxCwd || ctx.cwd, roots, mode);
+				writeAudit(taskDir, result.ok ? "ALLOW" : "BLOCK", toolName, result.ok && mode === "read" ? `read-global: ${raw}` : raw);
+				if (!result.ok) {
+					return {
+						block: true,
+						reason: sandboxOutsideRootsText(raw, roots.display),
+					};
+				}
+			}
+			return;
+		}
+
+		if (COMMAND_TOOLS.has(toolName)) {
+			const command = commandOf(input);
+			if (!command) return;
+			if (readonlyShell) {
+				// PLAN §4.3：只读白名单前置闸门；block 时审计 readonly:<被拒段首 token>，便于事后查“到底拒在哪段”
+				// （多段管道时取真正被拒那段的首 token——`Get-Content x | Where-Object …` 拒的是 where-object，
+				// 旧写法记全命令首 token 会记成 readonly:get-content，误导排查；重定向/未闭合引号整条拒时退回命令首 token）
+				const readonlyVerdict = checkReadonlyCommand(command);
+				if (!readonlyVerdict.ok) {
+					const rejectedSegment = splitReadonlySegments(command)?.find((s) => !readonlySegmentAllowed(s));
+					const firstToken = ((rejectedSegment ?? command).trim().split(/\s+/)[0] ?? "").toLowerCase();
+					writeAudit(taskDir, "BLOCK", toolName, `readonly:${firstToken}`);
+					return { block: true, reason: readonlyVerdict.reason };
+				}
+				// 白名单通过仍走下面的现有路径检查：只读模式按 read 模式放行（纯读绝对路径可访问，写路径由白名单拦），
+				// worker 模式保持 write 路径语义（越界照拦）
+			}
+			// readonly 模式额外跳过 git 写类子命令拦截：白名单已把写类 git 子命令（`branch -d` / `tag v1.0.0`）拒掉，
+			// 若再跑一遍，`git branch -a --list` 这类已放行查询会被旧文案误拦（实测 1-cf4f paths.log）；
+			// worker 模式（无 SUBAGENT_SHELL）不传 opts，拦截保持原样生效
+			const cmdMode: "read" | "write" = readonlyShell ? "read" : "write";
+			const verdict = checkCommand(
+				command,
+				sandboxCwd || ctx.cwd,
+				roots,
+				cmdMode,
+				process.env,
+				readonlyShell ? { gitWrite: false } : undefined,
+			);
+			writeAudit(taskDir, verdict.ok ? "ALLOW" : "BLOCK", toolName, command.slice(0, 400));
+			if (!verdict.ok) return { block: true, reason: verdict.reason };
+			return;
+		}
+	});
+}

@@ -1,0 +1,63 @@
+{
+  "name": "pi-subagent",
+  "version": "0.1.0",
+  "description": "Async subagents for Pi: isolated workers, explorers and reviewers with background dispatch, worktrees and report contracts.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "subagent",
+    "agent",
+    "worktree",
+    "orchestration"
+  ],
+  "author": "cai7199",
+  "homepage": "https://github.com/cai7199/pi-subagent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cai7199/pi-subagent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cai7199/pi-subagent/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./extensions/subagent/index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "files": [
+    "extensions/subagent",
+    "extensions/lib",
+    "agents",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node --experimental-transform-types --test test/*.test.ts",
+    "pack-check": "node scripts/pack-check.mjs",
+    "fresh-check": "node scripts/fresh-check.mjs",
+    "prepublishOnly": "npm run pack-check"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typebox": "^1.3.27"
+  }
+}

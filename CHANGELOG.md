@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.1.0 — 2026-12-03
+
+First public release.
+
+- Async `subagent` / `subagent_ops` tools with worker, explorer and reviewer roles.
+- Worker worktrees, parent-owned merge/drop, report contract and completion messages.
+- Bundled `reviewer.md`; local agent definitions override built-ins by filename.
+- Skills are resolved from the parent's Pi-visible skill list; missing bare names are skipped silently.
+- Extension names resolve to the package, installed Pi packages, or are skipped silently. The security set (`write-guard`, `subagent-sandbox`, `cc-safety-net`) is always requested; `subagent-sandbox` is bundled.
+- Portable defaults: package-relative `agents/`, `config/subagent-network.json`, and an optional `AUTO_GIT_CONFIG` for the shared repository helper.
+- `pack-check` and `fresh-check` release self-checks.
