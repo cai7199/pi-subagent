@@ -133,6 +133,15 @@ set AUTO_GIT_CONFIG=C:\path\to\pi-auto-git\extensions\auto-git\auto-git.json
 
 Without that variable, subagent uses the built-in defaults (`enabled: true`, `commit: false`, standard ignore list, empty deny list).
 
+## Coexistence with billion-context delegation
+
+`billion-context-pi` and the pi-native mode of `billion-context` both ship their own `acp_delegate*` sub-agent tools. Their auto-standdown detection only recognizes the `pi-subagents` package — it does not detect `pi-subagent`. If you keep all three, one session exposes two delegation tool surfaces and the model's choice between them gets noisier. Pick one: keep `pi-subagent` and disable the built-in delegate in the other project's own config:
+
+- `billion-context-pi` — set `{ "delegate": false }` in `~/.pi/acp.json` (global) or `<project>/.pi/acp.json` (per project).
+- `billion-context` (pi-native mode) — merge `{ "pi": { "subagents": false } }` into `~/.config/billion-context/billion-context.json` (or the file selected by `BILI_CONFIG_FILE`), then restart Pi.
+
+Context compression from either project stays active; only the redundant delegate tools are removed.
+
 ## Network policy
 
 Subagents inherit the parent's network by default. Optional policy configuration lives at `config/subagent-network.json` (relative to the package root) or the path in `SUBAGENT_NET_CONFIG`:
