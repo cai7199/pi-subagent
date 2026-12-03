@@ -159,6 +159,29 @@ test("loadAgentRoster：随包 reviewer 可解析，agentsDir 落在包根 agent
 	assert.ok(agentsDir().replace(/\\/g, "/").endsWith("/agents"));
 });
 
+test("agentsDir：<agentDir>/agents 优先，subagent.json 覆盖，缺失回落包内", () => {
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	const root = tempDir("pi-subagent-home-");
+	process.env.PI_CODING_AGENT_DIR = root;
+	try {
+		const fallback = agentsDir();
+		assert.ok(fallback.replace(/\\/g, "/").endsWith("/agents"), "空用户目录回落包内 agents");
+		const user = join(root, "agents");
+		mkdirSync(user);
+		assert.equal(agentsDir(), user, "用户目录存在时优先");
+		const custom = join(root, "custom");
+		mkdirSync(custom);
+		writeFileSync(join(root, "subagent.json"), JSON.stringify({ agentsDir: "custom" }));
+		assert.equal(agentsDir(), custom, "subagent.json 的 agentsDir 生效");
+		rmSync(custom, { recursive: true, force: true });
+		assert.equal(agentsDir(), user, "覆盖目录不可读时回落到用户目录");
+	} finally {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("parseAgentSpec：未知 frontmatter 键与非法 thinking 都会报错", () => {
 	const base = join(tempDir("pi-subagent-invalid-"), "probe.md");
 	assert.throws(() => parseAgentSpec("probe", "---\ntimeoutt: 10\n---\n\nbody\n", base, "local"), /unknown frontmatter key/);

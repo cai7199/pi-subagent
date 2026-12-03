@@ -86,24 +86,60 @@ export function moduleDir(): string | undefined {
 
 export { agentDir };
 
-function configOverrideAgentsDir(): string | undefined {
+function readAgentsDirOverride(file: string): string | undefined {
 	try {
-		const file = join(agentDir(), "99extensions.json");
 		if (!existsSync(file)) return undefined;
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as { subagent?: { agentsDir?: string } };
-		const dir = parsed?.subagent?.agentsDir;
-		return typeof dir === "string" && dir.length > 0 ? dir : undefined;
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+			agentsDir?: unknown;
+			subagent?: { agentsDir?: unknown };
+		};
+		const dir = parsed.agentsDir ?? parsed.subagent?.agentsDir;
+		return typeof dir === "string" && dir.trim().length > 0 ? dir.trim() : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-/** 默认 `<extensions>/../agents`；公开包里就是包根 `agents/` */
-export function agentsDir(): string {
-	const override = configOverrideAgentsDir();
-	if (override) return isAbsolute(override) ? override : resolve(agentDir(), override);
+/** 新文件 `subagent.json` 优先；旧 `99extensions.json` 里的 `subagent.agentsDir` 继续兼容。 */
+function configOverrideAgentsDir(): string | undefined {
+	return (
+		readAgentsDirOverride(join(agentDir(), "subagent.json")) ??
+		readAgentsDirOverride(join(agentDir(), "99extensions.json"))
+	);
+}
+
+/** 目录存在且真的能列出来才算可用；没权限 / 路径是文件都走回落。 */
+function readableDir(dir: string): boolean {
+	try {
+		return statSync(dir).isDirectory() && Array.isArray(readdirSync(dir));
+	} catch {
+		return false;
+	}
+}
+
+/** 随包 `agents/`：包里的 reviewer 与以后可能加的默认定义。 */
+export function bundledAgentsDir(): string {
 	const here = moduleDir();
 	return here ? resolve(here, "..", "..", "agents") : resolve(process.cwd(), "agents");
+}
+
+/**
+ * agent 目录解析顺序：
+ * 1. `<agentDir>/subagent.json` 的 `agentsDir`（旧 `99extensions.json` 的 `subagent.agentsDir` 兼容）
+ * 2. `<agentDir>/agents`（存在且可读）
+ * 3. 随包 `agents/`（默认配置，含 reviewer）
+ *
+ * 显式目录不可读时继续回落：一个拼错的路径不该让整个名册只剩内置项。
+ */
+export function agentsDir(): string {
+	const override = configOverrideAgentsDir();
+	if (override) {
+		const resolved = isAbsolute(override) ? override : resolve(agentDir(), override);
+		if (readableDir(resolved)) return resolved;
+	}
+	const user = join(agentDir(), "agents");
+	if (readableDir(user)) return user;
+	return bundledAgentsDir();
 }
 
 /** 绑定父进程实际入口。嵌入式宿主可显式提供同一安装的 CLI。 */

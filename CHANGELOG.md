@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 — 2026-12-03
+
+- Agent definitions now load from `<agentDir>/agents` by default, falling back to the package's `agents/` directory when it is missing or unreadable.
+- Directory overrides moved to `<agentDir>/subagent.json` (`{"agentsDir":"..."}`). The old `<agentDir>/99extensions.json` form remains supported.
+
 ## 0.1.1 — 2026-12-03
 
 - `npm test` now runs on Node 22 and Node 26; Node 26 removed `--experimental-transform-types`.

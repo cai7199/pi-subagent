@@ -78,17 +78,29 @@ The agent name comes from the filename. A local file with the same name replaces
 
 ### Where agents are loaded from
 
-Default: the package's own `agents/` directory (`<package>/agents`). To use your own directory, put this in `<agentDir>/99extensions.json`:
+Default: `<agentDir>/agents` (usually `~/.pi/agent/agents`). If that directory is missing or unreadable, the package's own `agents/` directory is used instead, so the bundled `reviewer` remains available out of the box.
+
+When your directory exists, it is the directory that is read. It does not inherit the package's agent files, so copy `reviewer.md` into it if you want the bundled reviewer alongside your own agents.
+
+To use a different directory, create `<agentDir>/subagent.json`:
+
+```json
+{
+  "agentsDir": "my-agents"
+}
+```
+
+A relative value resolves against `<agentDir>`. The old `<agentDir>/99extensions.json` form is still accepted for compatibility:
 
 ```json
 {
   "subagent": {
-    "agentsDir": "agents"
+    "agentsDir": "my-agents"
   }
 }
 ```
 
-A relative value resolves against `<agentDir>` (usually `~/.pi/agent`). When you override the directory, copy `reviewer.md` there if you still want the bundled reviewer.
+If the configured directory is unreadable, loading falls back to `<agentDir>/agents`, then to the package's `agents/` directory.
 
 ## Skills
 
