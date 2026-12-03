@@ -12,12 +12,6 @@ Requires Pi 1.7 or newer and Node 22.19+.
 pi install git:github.com/cai7199/pi-subagent
 ```
 
-After the npm release:
-
-```sh
-pi install npm:pi-subagent
-```
-
 For development against a checkout:
 
 ```sh
@@ -80,7 +74,7 @@ The agent name comes from the filename. A local file with the same name replaces
 
 Default: `<agentDir>/agents` (usually `~/.pi/agent/agents`). If that directory is missing or unreadable, the package's own `agents/` directory is used instead, so the bundled `reviewer` remains available out of the box.
 
-When your directory exists, it is the directory that is read. It does not inherit the package's agent files, so copy `reviewer.md` into it if you want the bundled reviewer alongside your own agents.
+When your directory exists, it is the directory that is read. It does not inherit the package's agent files, so copy `reviewer.md` into it to use the bundled reviewer alongside your own agents.
 
 To use a different directory, create `<agentDir>/subagent.json`:
 
@@ -116,7 +110,7 @@ Children always start with:
 `subagent-sandbox` ships inside this package. The other two are optional companions: if they are not installed, they are skipped silently, exactly like any other missing extension. For the intended protection, install them separately:
 
 ```sh
-pi install npm:pi-write-guard
+pi install git:github.com/cai7199/pi-write-guard
 pi install npm:cc-safety-net
 ```
 

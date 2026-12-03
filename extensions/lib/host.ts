@@ -8,7 +8,7 @@
  * `componentPrototype()`，它必须运行时读寢主包（见下）。
  * 其余归一函数（notify/repaint/sessionFile）等到第一个消费方搬进来时才加，不预先写。
  *
- * 当前对齐：@earendil-works/pi-coding-agent 1.7.0（pi-clean/releases/1.7.0）。
+ * 当前对齐：@earendil-works/pi-coding-agent 1.8.0（pi-clean/releases/1.8.0）。
  * 升级检查单：先 `node local/scripts/host-api.mjs <旧版本> <新版本>` 看成员级增删改（标了「本仓在用」的逐条复核），
  * 再读安装目录 docs/extensions.md 的「扩展 API」「事件」两节，对照 types.d.ts 的 ExtensionAPI 与 ExtensionContext，
  * 改下面的再出口名与上面「当前对齐」的版本号（`local/test/host-api.test.ts` 会钉住版本号，忘了改就红）。
