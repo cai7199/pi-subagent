@@ -90,7 +90,7 @@ const STATUS = Type.Union([Type.Literal("done"), Type.Literal("blocked")], {
 const BRIEF_FIELD_HINTS = {
 	context:
 		'One bullet per fact: the module, files or system boundary this task touches, the constraints, the assumptions, and the approaches already tried and ruled out. Not a summary of the request — the background a reader cannot infer. e.g. "Only Windows is supported; the Unix branch was deleted in 4.2" or "Hooking the child session directly was tried and broke revive".',
-	goal: "One deliverable and its acceptance check: what must be true before this agent reports. A worker names the focused command or observable proof (e.g. the focused test passing); an explorer names the question that must be answered — and what counts as answered.",
+	goal: "One deliverable and its acceptance check: what must be true before this agent reports. A worker names the focused command or observable proof (e.g. the focused test passing); an explorer names the question that must be answered — and what counts as answered; a reviewer names the change and the failure that would block it.",
 	downstream:
 		"How the caller consumes the output: its interface and the follow-up checks the caller owns. Keep these separate from the agent-owned acceptance in goal; baseline and full-suite checks belong here. For an explorer, name the decision it will settle.",
 	scope:
@@ -396,7 +396,7 @@ export const workerReportParameters = Type.Object({
 	needs_review: Type.Optional(
 		Type.Union([Type.Literal("skip"), Type.Literal("suggest"), Type.Literal("required")], {
 			description:
-				'Whether a reviewer pass is warranted before the caller merges: "skip" = trivial or mechanical, a review adds nothing; "suggest" = worth a review, but the caller may merge without it; "required" = the caller must dispatch a reviewer on the kept branch before merging. Judge the risk, not the diff size — a small change with wide blast radius is "required".',
+				'Whether a review is warranted before merge: "skip" = trivial or mechanical, a review adds nothing; "suggest" = worth a review, not blocking; "required" = must be reviewed before merge. Judge the risk, not the diff size — a small change with wide blast radius is "required".',
 		}),
 	),
 });
@@ -435,7 +435,7 @@ const FINDING_ITEM = Type.Object({
 	fix: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "One-line fix, for the worker — you do not apply it. Fixes go back to the worker, never to the reviewer.",
+			description: "One-line fix, when it is obvious; you do not apply it.",
 		}),
 	),
 });
@@ -458,7 +458,7 @@ export const reviewerReportParameters = Type.Object({
 				Type.String({
 					minLength: 1,
 					description:
-						"Something you did not check: a test you did not run, a file outside the diff, a read-only shell limit — name it concretely.",
+						"A gap you left — an unrun test, a file outside the diff, a read-only shell limit — or a gap in the change itself, e.g. a changed path no test covers. Name it concretely.",
 				}),
 				{
 					description:
