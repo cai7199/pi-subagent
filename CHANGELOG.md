@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 — 2026-12-05
+
+### Fixed
+
+- The dependency read-only guard no longer reports `skipped:unsupported` for NTFS installs on the system volume when `fsutil` is denied without elevation: it falls back to `[System.IO.DriveInfo]::DriveFormat` (no admin needed) and caches the result per drive, so the icacls deny actually engages on a normal non-admin Pi install on C:.
+
 ## 0.1.5 — 2026-12-04
 
 ### Changed

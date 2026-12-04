@@ -9,7 +9,7 @@
  * 已知边界（不验证，只记录）：当前用户可被 icacls /deny 生效，但以管理员身份运行时
  * 组权限（Administrators 全控）可能绕过该 deny——这是 Windows ACL 的固有行为。
  *
- * 结构铁律：本文件只依赖 node:builtin；所有外部命令（fsutil / icacls）都通过
+ * 结构铁律：本文件只依赖 node:builtin；所有外部命令（fsutil / powershell / icacls）都通过
  * 注入的 Runner 执行，单测用假 runner，绝不真跑 icacls 改系统状态。
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
@@ -127,28 +127,84 @@ export function driveOf(dir: string): string | undefined {
 	return m ? `${m[0][0].toUpperCase()}:` : undefined;
 }
 
+/** 在命令输出里找已知卷名：优先 "File System(s):" 行，兜底扫关键词（本地化输出里卷名仍是 ASCII）。 */
+function fsNameIn(out: string): string | undefined {
+	const line = out.match(/File System\(s\):\s*([A-Za-z0-9]+)/i);
+	if (line) return line[1];
+	const upper = out.toUpperCase();
+	for (const known of ["NTFS", "ReFS", "exFAT", "FAT32", "FAT16", "FAT12", "FAT"]) {
+		if (upper.includes(known.toUpperCase())) return known;
+	}
+	return undefined;
+}
+
+/**
+ * 免提权的兜底探针：fsutil 查系统卷（如 C:）在非提权进程里会 `Error 5: Access is denied`，
+ * 而普通用户跑的 pi 默认就装在系统卷上——不兜底的话 ACL 层等于永远不生效。
+ * 走 BCL 的 DriveInfo.DriveFormat（GetVolumeInformationW，不需要管理员），实测约 0.15s；
+ * 卷名是 ASCII，PowerShell 输出按 utf8 解码不受系统代码页影响。任何异常/非零退出 → undefined。
+ */
+function probeFsViaPowershell(drive: string, run: Runner): string | undefined {
+	try {
+		const res = run("powershell", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			`[System.IO.DriveInfo]::new('${drive}').DriveFormat`,
+		]);
+		if (res.status !== 0) return undefined;
+		return fsNameIn(res.stdout ?? "");
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * 读卷类型原始名（"NTFS" / "ReFS" / "exFAT" ……），取不到返回 undefined。
- * 优先 "File System(s):" 行；兜底在输出里找已知关键词（exFAT 上 icacls 失败时
- * 输出里也只有这些词）。命令失败或无法识别 → undefined。
+ * 先跑快的原生探针（fsutil，20–130ms）；失败或输出认不出时再走 PowerShell 兜底（约 0.15s）：
+ * 非提权进程查系统卷只有兜底这条路能拿到卷名。两条都失败 → undefined（安静降级）。
  */
 export function probeVolumeFs(dir: string, run: Runner): string | undefined {
 	const drive = driveOf(dir);
 	if (!drive) return undefined;
-	let res: { status: number; stdout: string };
 	try {
-		res = run("fsutil", ["fsinfo", "volumeinfo", drive]);
-	} catch {
-		return undefined;
+		const res = run("fsutil", ["fsinfo", "volumeinfo", drive]);
+		if (res.status === 0) {
+			const name = fsNameIn(res.stdout ?? "");
+			if (name) return name;
+		}
+	} catch { /* fsutil 不存在/被拒 → 走兜底 */ }
+	return probeFsViaPowershell(drive, run);
+}
+
+/**
+ * 带进程内缓存的探测：卷类型运行期不变，按「盘符 + runner 身份」缓存——
+ * runner 稳定（生产里是模块级 realRunner）才有缓存效果；单测每个用例新建假 runner，
+ * 天然互不串味。缓存也存 undefined：慢兜底（~0.15s）失败一次后不再每次派发都重付。
+ */
+const volumeFsCache = new WeakMap<Runner, Map<string, string | undefined>>();
+
+export function probeVolumeFsCached(dir: string, run: Runner): string | undefined {
+	const drive = driveOf(dir);
+	if (!drive) return undefined;
+	let perDrive = volumeFsCache.get(run);
+	if (!perDrive) {
+		perDrive = new Map();
+		volumeFsCache.set(run, perDrive);
 	}
-	if (res.status !== 0) return undefined;
-	const out = res.stdout ?? "";
-	const line = out.match(/File System\(s\):\s*([A-Za-z0-9]+)/i);
-	if (line) return line[1];
-	for (const known of ["NTFS", "ReFS", "exFAT", "FAT32", "FAT16", "FAT12", "FAT"]) {
-		if (out.toUpperCase().includes(known)) return known;
-	}
-	return undefined;
+	if (perDrive.has(drive)) return perDrive.get(drive);
+	const name = probeVolumeFs(dir, run);
+	perDrive.set(drive, name);
+	return name;
+}
+
+/** 卷名 → 类别：NTFS/ReFS 可挂 ACL；exFAT/FAT* 已知无 ACL；其余（含探测失败）unknown。 */
+function classifyFs(name: string | undefined): FsKind {
+	const n = name?.toLowerCase();
+	if (n === "ntfs") return "ntfs";
+	if (n === "refs") return "refs";
+	if (n === "exfat" || n === "fat32" || n === "fat16" || n === "fat12" || n === "fat") return "other";
+	return "unknown";
 }
 
 /**
@@ -156,11 +212,7 @@ export function probeVolumeFs(dir: string, run: Runner): string | undefined {
  * 命令失败或无法识别 → "unknown"。run 是注入的命令执行器，测试用假 runner。
  */
 export function detectVolumeFs(dir: string, run: Runner): FsKind {
-	const name = probeVolumeFs(dir, run)?.toLowerCase();
-	if (name === "ntfs") return "ntfs";
-	if (name === "refs") return "refs";
-	if (name === "exfat" || name === "fat32" || name === "fat16" || name === "fat12" || name === "fat") return "other";
-	return "unknown";
+	return classifyFs(probeVolumeFs(dir, run));
 }
 
 /**
@@ -207,7 +259,9 @@ export interface GuardReportOpts {
  */
 export function guardReport(opts: GuardReportOpts): GuardReport {
 	const env = opts.env ?? process.env;
-	const fs = detectVolumeFs(opts.dir, opts.run);
+	// 一次探测同时给出类别与卷名：other 分支的 skipped:<卷名> 不必二次探测（旧版会重复跑一遍 fsutil）。
+	const volumeName = probeVolumeFsCached(opts.dir, opts.run);
+	const fs = classifyFs(volumeName);
 	let acl: GuardReport["acl"];
 	if ((env?.SUBAGENT_DEPS_GUARD ?? "").toLowerCase() === "off") {
 		acl = "skipped:disabled";
@@ -224,7 +278,7 @@ export function guardReport(opts: GuardReportOpts): GuardReport {
 			acl = held ? "enforced" : "failed";
 		}
 	} else {
-		const name = fs === "other" ? probeVolumeFs(opts.dir, opts.run) : undefined;
+		const name = fs === "other" ? volumeName : undefined;
 		acl = name ? `skipped:${name.toLowerCase()}` : "skipped:unsupported";
 	}
 	const permission: GuardReport["permission"] = opts.permission?.toLowerCase() === "on" ? "on" : "off";
