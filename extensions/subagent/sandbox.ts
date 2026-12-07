@@ -617,6 +617,9 @@ export function checkCommand(
 type ReadonlyRule = (tokens: string[]) => boolean;
 const allowAnyArgs: ReadonlyRule = () => true;
 
+/** 去首尾引号：PowerShell 会把 `"--pre"` 当字面参数传给原生命令，查标志前先剥掉引号。 */
+const unquoteReadonlyToken = (token: string): string => token.replace(/^['"]+|['"]+$/g, "");
+
 function readonlyGitAllowed(tokens: string[]): boolean {
 	const args = tokens.slice(1);
 	// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
@@ -625,8 +628,13 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 	// `-O<pager>` / `--open-files-in-pager=<pager>` 会让 git 启动任意原生程序（长选项还接受唯一前缀缩写），
 	// 实测 `git grep -O"cmd /c calc" foo` 能过闸，按前缀一并拒。
 	if (args.some((t) => {
-		const x = t.replace(/^['"']+|['"']+$/g, "");
-		return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output" || x.startsWith("-O") || x.startsWith("--open");
+		const x = unquoteReadonlyToken(t);
+		const lower = x.toLowerCase();
+		// git 的长选项接受唯一前缀缩写，所以按前缀拦：`--ext-d`、`--textc`、`--out` 等。
+		return x.startsWith("-c") || x.startsWith("-o") || x.startsWith("-O") ||
+			lower.startsWith("--config") || lower.startsWith("--no-i") || lower === "--out" || lower.startsWith("--out=") ||
+			lower.startsWith("--open") || lower.startsWith("--ext-") || lower.startsWith("--text") ||
+			lower.startsWith("--filter") || lower.startsWith("--show-sig");
 	})) return false;
 	// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
 	// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
@@ -644,6 +652,12 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 		case "stash": return third === "list";
 		default: return true;
 	}
+}
+
+function readonlyGetCommandAllowed(tokens: string[]): boolean {
+	// `Get-Command -Module` / `-FullyQualifiedModule` 会加载模块（模块代码会执行）；
+	// PowerShell 允许唯一前缀缩写（`-Mo`、`-F`），所以按前缀拒，而不是只认全名。
+	return !tokens.slice(1).some((t) => /^-[mf][a-z]*(?:[:=]|$)/i.test(unquoteReadonlyToken(t)));
 }
 
 function readonlyNodeAllowed(tokens: string[]): boolean {
@@ -666,8 +680,8 @@ function readonlyTscAllowed(tokens: string[]): boolean {
 const READONLY_RULES = new Map<string, ReadonlyRule>([
 	["git", readonlyGitAllowed],
 	["rg", allowAnyArgs],
-	["ls", allowAnyArgs], ["dir", allowAnyArgs], ["get-childitem", allowAnyArgs], ["get-content", allowAnyArgs], ["select-string", allowAnyArgs], ["findstr", allowAnyArgs], ["get-command", allowAnyArgs],
-	["get-location", allowAnyArgs], ["get-item", allowAnyArgs], ["test-path", allowAnyArgs], ["resolve-path", allowAnyArgs],
+	["ls", allowAnyArgs], ["dir", allowAnyArgs], ["get-childitem", allowAnyArgs], ["get-content", allowAnyArgs], ["select-string", allowAnyArgs], ["findstr", allowAnyArgs],
+	["get-location", allowAnyArgs], ["get-item", allowAnyArgs], ["test-path", allowAnyArgs], ["resolve-path", allowAnyArgs], ["get-command", readonlyGetCommandAllowed],
 	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
 	["cd", allowAnyArgs], ["set-location", allowAnyArgs], ["sl", allowAnyArgs], ["push-location", allowAnyArgs], ["pop-location", allowAnyArgs],
 	// 只读管道尾段 cmdlet（task-14 缺口：`Get-ChildItem … | Select-Object -First 30` 实测被拒）。
@@ -813,7 +827,7 @@ function readonlySegmentAllowed(segment: string): boolean {
 		}
 	}
 	for (const token of tokens.slice(1)) {
-		if (READONLY_WRITE_FLAG.test(token)) return false;
+		if (READONLY_WRITE_FLAG.test(unquoteReadonlyToken(token))) return false;
 	}
 	return rule(tokens);
 }
