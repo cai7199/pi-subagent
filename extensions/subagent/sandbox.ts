@@ -736,7 +736,7 @@ function stripGitGlobalOptions(args: string[]): string[] {
 
 /** git 只读子命令；branch/tag/remote/worktree/stash 再校验第三 token（两段式组合） */
 const GIT_READONLY_SUBCOMMANDS = new Set([
-	"status", "log", "show", "diff", "grep", "ls-files", "ls-tree", "rev-parse",
+	"status", "log", "show", "diff", "diff-tree", "merge-base", "show-ref", "grep", "ls-files", "ls-tree", "rev-parse",
 	"cat-file", "blame", "describe", "shortlog",
 	"branch", "tag", "remote", "worktree", "stash",
 ]);
