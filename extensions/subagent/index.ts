@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { basename, dirname, join, resolve } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "../lib/host.ts";
-import { sessionFileOf } from "../lib/host.ts";
+import { notify, sessionFileOf } from "../lib/host.ts";
 import { SUBAGENT_ENV_KEY } from "../lib/identity.ts";
 import { emitChannel } from "../lib/bus.ts";
 import { agentDir } from "../lib/agent-dir.ts";
@@ -25,6 +25,8 @@ import { planWorkerRepo, prepareWorkerRepo } from "./dispatch-repo.ts";
 import { unpackParam } from "../lib/tool-params.ts";
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice, parseGuardLine } from "./deps-guard.ts";
+import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
+import { formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
 import { customTypeOf, formatElapsedMs, formatTokens, Injector, reviveSlotStatus, stateLabel, truncateForInjection } from "./inject.ts";
 import {
 	NUDGE_PROMPT,
@@ -98,6 +100,7 @@ import {
 	resolveTaskId,
 	gitSubagentsBase,
 	sessionIdFromFile,
+	settleReportArtifacts,
 	taskDirFor,
 	taskPaths,
 	taskRootOf,
@@ -119,7 +122,7 @@ import { INJECT_TAIL_LINES, NO_PAINT, renderAsking, renderInjection, renderRecov
 export { stoppedHeader } from "./subagent-panel.ts";
 import { WatchOverlay, panelWidth, type WatchSource, type WatchTask } from "./watch.ts";
 import { branchTipOf, deleteBranchAtTip, deleteBranchInHead } from "./git.ts";
-import { changedFilesBetween, classifyPruneTask, cleanupHasActiveOwner, commitWorktree, createWorktree, coversPath, declarationsConflict, detectWipedInBranch, dirtyFilesOf, dropWorktree, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, headCommitOf, sessionRootsOf, listSubagentBranches, mergeWorktree, patchAlreadyInHead, patchChanges, patchContentInHead, reclaimFinishedTasks, reclaimWorktree, removeDirRetried, repoKeyOf, readSeedSize, resolveDeclaredPaths, selectPatchPaths, branchName, branchUniqueCommits, type PruneTaskVerdict } from "./worktree.ts";
+import { changedFilesBetween, classifyPruneTask, cleanupHasActiveOwner, commitWorktree, createWorktree, coversPath, declarationsConflict, detectWipedInBranch, dirtyFilesOf, dropWorktree, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, headCommitOf, sessionRootsOf, listSubagentBranches, mergeWorktree, patchAlreadyInHead, patchChanges, patchContentInHead, reclaimFinishedTasks, reclaimWorktree, removeDirRetried, repoKeyOf, readSeedSize, resolveDeclaredPaths, selectPatchPaths, branchName, branchUniqueCommits, ignoredFiles, validateWorktreeGitPointer, type PruneTaskVerdict } from "./worktree.ts";
 
 // ── 常量 ────────────────────────────────────────────────────────────
 
@@ -388,10 +391,25 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	const order: string[] = [];
 	const queue: string[] = [];
 	const injector = new Injector(pi);
-	/** 本进程内已入队注入（尚未回执）的任务 id：turn_end / recover 据此去重，保证同一通知不重复进上下文 */
+	/** 本扩展实例内已入队注入（尚未回执）的任务 id：turn_end / recover 的快速路径；跨实例靠 delivery.claim */
 	const injectionQueuedTaskIds = new Set<string>();
 
+	/** 取得持久化投递权；token 是成功后删 claim 的凭据。没抢到就不许 queue。 */
+	function claimInjection(rt: TaskRuntime, attempt: number): string | undefined {
+		const result = claimDelivery(taskPaths(rt.dir), rt.meta.taskId, attempt, INSTANCE_ID);
+		if (!result.claimed || !result.token) return undefined;
+		injectionQueuedTaskIds.add(rt.meta.taskId);
+		return result.token;
+	}
+
+	function releaseInjection(rt: TaskRuntime, token: string): void {
+		releaseDeliveryClaim(taskPaths(rt.dir), token);
+		injectionQueuedTaskIds.delete(rt.meta.taskId);
+	}
+
 	let running = 0;
+	/** 只读任务落到纯文本闸时，每个扩展实例只提示一次；避免每次派发都刷屏。 */
+	let textOnlyNoticeShown = false;
 	let scope: SessionScope | undefined;
 	/** 已登记到产物账本的 base（`<repo>/.git/subagents`）：会话可跳仓派活，每个 base 各登记一次 */
 	const registeredBases = new Set<string>();
@@ -635,6 +653,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		rt.turnHadTool = false;
 		persist(rt);
 
+		const base = specOf(rt);
+		if (!base) {
+			finish(rt, "fail", `agent "${rt.meta.spec.agent}" is no longer defined (it left agents/ and contract.ts §10)`);
+			return;
+		}
+		if (base.worktree) rt.meta.spec.worktree = true; // 兼容恢复旧的自定义写代理任务
 		// worker 先在仓库里拉一棵 worktree（异步跑 git，不冻 UI）
 		if (rt.meta.spec.worktree && !rt.meta.worktree) {
 			try {
@@ -662,10 +686,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		let handle: ChildHandle;
 		const warnings: string[] = [];
 		try {
-			const base = specOf(rt);
-			if (!base) {
-				finish(rt, "fail", `agent "${rt.meta.spec.agent}" is no longer defined (it left agents/ and contract.ts §10)`);
-				return;
+			if (base.worktree && rt.meta.worktree && rt.meta.repo) {
+				const pointer = await validateWorktreeGitPointer(rt.meta.worktree, rt.meta.repo, rt.meta.branch);
+				if (!pointer.ok) throw new Error(`cannot start child in an unverified worktree: ${pointer.reason}`);
 			}
 			const spec = withChildTools(base);
 			// 第 2 次崩溃重跑换父会话模型；父模型不可得就退回 agent 声明值
@@ -725,10 +748,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			} catch {
 				/* 写失败不致命：子侧读不到/解析失败回落 SUBAGENT_DEADLINE env 值 */
 			}
-			handle = spawnChild({
+			handle = await spawnChild({
+				verifyAcl: true,
 				cli: piCliPath(),
 				args,
 				cwd: rt.meta.spec.cwd,
+				repo: rt.meta.repo,
 				// 子代理侧扩展靠这几个变量定位任务目录、schema 与沙箱边界
 				env: {
 					...childEnv,
@@ -750,14 +775,25 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
+		if (rt.closing) {
+			await handle.close();
+			return;
+		}
 		handles.set(rt.meta.taskId, handle);
 		rt.meta.pid = handle.pid;
+		rt.meta.isolation = handle.isolation;
+		rt.meta.isolationReason = handle.isolationReason;
+		if (handle.isolationReason) note(rt, `[isolation] ${handle.isolation}: ${handle.isolationReason}`);
 		persist(rt);
 		// deps-guard：spawn 时守卫报告已写进 <taskDir>/paths.log 首行；卷类型不支持 ACL 时每个父会话只提示一次。
 		// 该提示是运维信息，走 UI 通道而不注入会话上下文（防御边界不裸给模型）；拿不到 ui 就静默不提示，也不占去重名额。
 		const guardUi = lateCtxRead((hostCtx) => hostCtx.ui) ?? widgetUi;
 		const guardNotice = guardUi ? guardNoticeOf(rt) : undefined;
 		if (guardNotice) guardUi?.notify?.(guardNotice, "warning");
+		if ((handle.isolation === "text-only" || handle.isolation === "command-guard") && !textOnlyNoticeShown) {
+			textOnlyNoticeShown = true;
+			guardUi?.notify?.("当前任务使用内置命令和路径检查，ACL 隔离未生效。", "warning");
+		}
 		// 依赖树快照差异（沙箱三章 B）：同样是运维信息，走 UI 不进会话上下文
 		const depsNotice = guardUi ? depsChangeNoticeOf(rt) : undefined;
 		if (depsNotice) guardUi?.notify?.(depsNotice, "warning");
@@ -830,6 +866,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				if (name === "ask_parent") clearAsking(rt);
 				if (name === "report") {
 					// 以验收后落盘为准；原生参数校验失败、业务拒收都不能关闭催交。
+					settleReportPayload(taskPaths(rt.dir));
 					rt.sawReport = existsSync(taskPaths(rt.dir).reportJson);
 					if (rt.sawReport) markReporting(rt);
 					else if (event.isError === true && rt.meta.state === "final" && canResetFinal(rt.meta)) {
@@ -846,6 +883,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			// 一轮结束：交过报告就收工；没交就按预算催缴，催不动才判失败（plan §7）
 			if (rt.closing) return;
 			const paths = taskPaths(rt.dir);
+			settleReportPayload(paths);
 			const hasReport = existsSync(paths.reportJson);
 			if (hasReport) {
 				markReporting(rt);
@@ -1026,12 +1064,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	function newestQuestion(taskDir: string): { n: number; question: string; at: string } | undefined {
 		try {
 			let best: { n: number; question: string; at: string } | undefined;
-			for (const name of readdirSync(taskDir)) {
+			const qa = join(taskDir, "qa");
+			const files = [taskDir, ...(existsSync(qa) ? [qa] : [])].flatMap((dir) => readdirSync(dir).map((name) => ({ dir, name })));
+			for (const { dir, name } of files) {
 				const hit = QUESTION_FILE_RE.exec(name);
 				if (!hit) continue;
 				const n = Number(hit[1]);
 				if (best && n <= best.n) continue;
-				const parsed = readJsonFile<{ question?: unknown; at?: unknown }>(join(taskDir, name));
+				const parsed = readJsonFile<{ question?: unknown; at?: unknown }>(join(dir, name));
 				if (!parsed || typeof parsed.question !== "string") continue;
 				best = {
 					n,
@@ -1087,6 +1127,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		rt.finalTimer = setTimeout(() => {
 			if (rt.closing) return; // 窗口内已交报告（done）或被取消——不强制 timeout
 			const paths = taskPaths(rt.dir);
+			settleReportPayload(paths);
 			if (existsSync(paths.reportJson)) return; // 报告已落盘，留给 settled 路径收 done
 			const handle = handles.get(rt.meta.taskId);
 			if (handle) handle.abort();
@@ -1163,6 +1204,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		const graceMs = finalGraceMs(rt.meta.spec.agent);
 		if (rt.finalTimer) clearTimeout(rt.finalTimer);
 		armFinalWindow(rt, graceMs);
+	}
+
+	function settleReportPayload(paths: TaskPaths): void {
+		settleReportArtifacts(paths);
 	}
 
 	function finish(rt: TaskRuntime, state: TaskState, reason?: string, opts?: { silent?: boolean }): Promise<void> {
@@ -1261,8 +1306,32 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			// worker 可以改 worktree 里的 .git 文件；父侧在跑任何 git 之前先校验指针，
+			// 否则 export/commit 可能被引到别的 gitdir/分支。失败只跳过 git 产物并留 warning。
+			let worktreeGitOk = true;
+			if (rt.meta.worktree && rt.meta.repo) {
+				const pointer = await validateWorktreeGitPointer(rt.meta.worktree, rt.meta.repo, rt.meta.branch);
+				if (!pointer.ok) {
+					worktreeGitOk = false;
+					rt.meta.warnings = [...(rt.meta.warnings ?? []), `worktree .git pointer rejected: ${pointer.reason ?? "unknown"}`];
+				}
+			}
+			if (worktreeGitOk && rt.meta.worktree) {
+				try {
+					const ignored = await ignoredFiles(rt.meta.worktree);
+					if (ignored.length > 0) {
+						writeFileSync(join(rt.dir, "ignored.txt"), `${ignored.join("\n")}\n`, "utf8");
+						rt.meta.warnings = [
+							...(rt.meta.warnings ?? []),
+							`ignored files not included in patch: ${ignored.length} (see ignored.txt)`,
+						];
+					}
+				} catch {
+					/* 清单失败不阻断收尾；add -A 本来也不会收 ignored */
+				}
+			}
 			let patch: { patchFile: string; patchBytes: number } | undefined;
-			if (rt.meta.worktree) {
+			if (worktreeGitOk && rt.meta.worktree) {
 				try {
 					patch = await exportPatch(rt.meta.worktree, rt.dir, rt.meta.seedTree);
 				} catch {
@@ -1274,8 +1343,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			// 工作区干净 → 摘除自带安全网；commit 失败时残留会拒绝摘除，正好留档）。分支保留作「待取」载体——
 			// worktree 是可重建的检出副本；非 done 的 worktree 是 resume 的载体，一律不动
 			const wiped: string[] = [];
-			if (rt.meta.worktree && state === "done") {
-				rt.meta.commit = await commitWorktree(rt.meta.worktree, `task ${rt.meta.taskId}: ${rt.meta.spec.agent} ${state}`, { wiped });
+			if (worktreeGitOk && rt.meta.worktree && state === "done") {
+				rt.meta.commit = await commitWorktree(
+					rt.meta.worktree,
+					`task ${rt.meta.taskId}: ${rt.meta.spec.agent} ${state}`,
+					{ wiped },
+					rt.meta.repo ? { repo: rt.meta.repo, branch: rt.meta.branch } : undefined,
+				);
 				if (wiped.length > 0) rt.meta.wiped = wiped;
 				if (rt.meta.repo) await reclaimWorktree({ repoCwd: rt.meta.repo, worktree: rt.meta.worktree });
 			}
@@ -1286,7 +1360,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			}
 			persist(rt);
 
-			const report = readJsonFile<Record<string, unknown>>(paths.reportJson);
+			const report = (() => {
+				settleReportPayload(paths);
+				return readJsonFile<Record<string, unknown>>(paths.reportJson);
+			})();
 			// 子侧写 report.md 时 patch.diff 尚未导出（## Changes 只能写 (none)）；补丁导出后按机械解析结果重写，
 			// 档案用途全量不截断。重写失败不拖收尾（report.json 已是权威落盘）
 			if (report) {
@@ -1297,14 +1374,33 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					/* ignore */
 				}
 			}
-			if (!shuttingDown && finishInjectionIsCurrent(rt.meta.attempt, attemptAtFinish, resuming.has(rt.meta.taskId)) && !injectionQueuedTaskIds.has(rt.meta.taskId)) {
-				injectionQueuedTaskIds.add(rt.meta.taskId);
-				const p = injector.queue(customTypeOf(rt.meta.spec.agent), renderInjection(rt, state, elapsed, paths, patch, report));
-				void p.then(() => {
-					rt.meta.delivered = true;
-					persist(rt);
-					injectionQueuedTaskIds.delete(rt.meta.taskId);
-				});
+			if (
+				!shuttingDown &&
+				finishInjectionIsCurrent(rt.meta.attempt, attemptAtFinish, resuming.has(rt.meta.taskId)) &&
+				!injectionQueuedTaskIds.has(rt.meta.taskId)
+			) {
+				const token = claimInjection(rt, attemptAtFinish);
+				if (token) {
+					try {
+						const queued = injector.queue(
+							customTypeOf(rt.meta.spec.agent),
+							renderInjection(rt, state, elapsed, paths, patch, report),
+						);
+						void queued
+							.then(() => {
+								rt.meta.delivered = true;
+								persist(rt);
+							})
+							.catch(() => {
+								/* 发送失败时 Injector 会把消息放回 pending；真 reject 也不留 claim，交给后续补投 */
+							})
+							.finally(() => {
+								releaseInjection(rt, token);
+							});
+					} catch {
+						releaseInjection(rt, token);
+					}
+				}
 			}
 		} finally {
 			running = Math.max(0, running - 1);
@@ -1560,6 +1656,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				elapsedMs: rt.startedAt > 0 ? (rt.endedAt ?? now) - rt.startedAt : 0,
 				tool: rt.currentToolDetail ?? rt.currentTool,
 				asking: rt.meta.pending?.question,
+				isolation: rt.meta.isolation,
 			});
 		}
 		return live;
@@ -1649,6 +1746,29 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			await runPrune(ctx);
 		},
 	});
+
+	// 低权隔离的用户侧入口：只暴露一个动作，不把账户/SID/ACL 细节抛给用户。
+	const runSetupAction = async (op: "check" | "install", ctx: ExtensionContext): Promise<string> => {
+		const before = await inspectLowPrivSetupAsync();
+		if (op === "check" || before.status === "ready") return formatSetupStatus(before);
+		if (!ctx.hasUI) return "低权隔离需要桌面终端执行 /subagent-setup";
+		const ok = await ctx.ui.confirm("配置低权隔离？", "需要一次 Windows UAC 授权。");
+		if (!ok) return "已保留内置命令和路径检查";
+		notify(ctx.ui, "等待 Windows UAC 授权…", "info");
+		const run = await runLowPrivSetupAsync();
+		const after = await verifyLowPrivSetupAsync();
+		if (after.status === "ready") return "低权隔离已启用";
+		return run.ok ? "隔离验证失败，已保留内置命令和路径检查" : "配置未完成，已保留内置命令和路径检查";
+	};
+
+	const setupCommand = {
+		description: "一键配置低权隔离（一次 UAC）",
+		handler: async (_args: string, ctx: ExtensionContext) => {
+			const line = await runSetupAction("install", ctx);
+			notify(ctx.ui, line, line === "低权隔离已启用" ? "info" : "warning");
+		},
+	};
+	pi.registerCommand("subagent-setup", setupCommand);
 
 	pi.registerTool({
 		name: "subagent",
@@ -2803,14 +2923,26 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 			if (TERMINAL_STATES.has(meta.state)) {
 				if (!meta.delivered && !injectionQueuedTaskIds.has(meta.taskId)) {
-					injectionQueuedTaskIds.add(meta.taskId);
-					const p = injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir));
-					void p.then(() => {
-						meta.delivered = true;
-						try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
-						injectionQueuedTaskIds.delete(meta.taskId);
-					});
-					changed = true;
+					const token = claimInjection(rt, meta.attempt);
+					if (token) {
+						try {
+							const queued = injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir));
+							void queued
+								.then(() => {
+									meta.delivered = true;
+									try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
+								})
+								.catch(() => {
+									/* 发送失败由 Injector 重排；真 reject 释放 claim 后由下一轮补投 */
+								})
+								.finally(() => {
+									releaseInjection(rt, token);
+								});
+							changed = true;
+						} catch {
+							releaseInjection(rt, token);
+						}
+					}
 				}
 				continue;
 			}
@@ -2833,14 +2965,24 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			} catch {
 				/* ignore */
 			}
-			if (!injectionQueuedTaskIds.has(meta.taskId)) {
-				injectionQueuedTaskIds.add(meta.taskId);
-				const p = injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir, resumeNote(meta)));
-				void p.then(() => {
-					meta.delivered = true;
-					try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
-					injectionQueuedTaskIds.delete(meta.taskId);
-				});
+			const token = claimInjection(rt, meta.attempt);
+			if (token) {
+				try {
+					const queued = injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir, resumeNote(meta)));
+					void queued
+						.then(() => {
+							meta.delivered = true;
+							try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
+						})
+						.catch(() => {
+							/* 发送失败由 Injector 重排 */
+						})
+						.finally(() => {
+							releaseInjection(rt, token);
+						});
+				} catch {
+					releaseInjection(rt, token);
+				}
 			}
 			changed = true;
 		}
@@ -2869,6 +3011,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		// 已经恢复进 tasks（下表）——不广播的话，消费者（todo）会一直以为空闲，拿“等待期不催收”
 		// 这份保护当不存在。
 		emitBusy();
+		// 低权隔离自检：启动时就提示，而不是等第一次只读任务已经跑成 text-only 才提示。
+		// 只做便宜检查（不 spawn bridge 验凭据）；凭据缺失由 /subagent-setup 的完整检查兜底。
+		if (ctx.hasUI) {
+			const isolation = inspectLowPrivSetup(process.env, { probeCredentials: false });
+			if (isolation.status !== "ready") notify(ctx.ui, formatSetupStatus(isolation), "warning");
+		}
 		// P3 清扫 + 结束态回收 + 跨会话巡检 + prune 分类：会话开启时一次性批量完成——
 		// 本会话「已合并 + worktree 已回收 + 非故意保留」分支删除；结束态任务回收（done：清 sessions/ 与 tmp/；
 		// 可唤醒终态 fail/timeout/aborted：只清 tmp/、会话文件保留；done +（已合并 / 从未建过 worktree）+ 过 TTL → 整删任务目录；
@@ -2976,13 +3124,24 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				needsFlush = true;
 				continue;
 			}
-			injectionQueuedTaskIds.add(rt.meta.taskId);
-			const p = injector.queue(customTypeOf(rt.meta.spec.agent), renderRecovered(rt, rt.dir));
-			void p.then(() => {
-				rt.meta.delivered = true;
-				persist(rt);
-				injectionQueuedTaskIds.delete(rt.meta.taskId);
-			});
+			const token = claimInjection(rt, rt.meta.attempt);
+			if (!token) continue;
+			try {
+				const queued = injector.queue(customTypeOf(rt.meta.spec.agent), renderRecovered(rt, rt.dir));
+				void queued
+					.then(() => {
+						rt.meta.delivered = true;
+						persist(rt);
+					})
+					.catch(() => {
+						/* 发送失败由 Injector 重排 */
+					})
+					.finally(() => {
+						releaseInjection(rt, token);
+					});
+			} catch {
+				releaseInjection(rt, token);
+			}
 		}
 		if (needsFlush) injector.flush();
 	});
