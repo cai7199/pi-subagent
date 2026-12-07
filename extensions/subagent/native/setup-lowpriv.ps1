@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$ConfigPath,
     [Parameter(Mandatory=$true)][string]$BridgeSource,
     [Parameter(Mandatory=$true)][string]$BridgeExe,
+    [string]$BridgeVersion = "",
     [Parameter(Mandatory=$true)][string]$LogPath,
     [string]$Extensions = "",
     [string]$Tooling = "",
@@ -11,6 +12,8 @@ param(
 $ErrorActionPreference='Stop'
 $staged = $null
 $stagedConfig = $null
+$reuse = $false
+$bridge = $null
 function Install-File([string]$Source, [string]$Destination) {
     if ([IO.File]::Exists($Destination)) {
         # Windows PowerShell 5 converts $null to an empty string in File.Replace.
@@ -22,17 +25,29 @@ function Install-File([string]$Source, [string]$Destination) {
 try {
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ConfigPath)) | Out-Null
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($BridgeExe)) | Out-Null
-    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    if (-not (Test-Path -LiteralPath $compiler)) { $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
-    $staged = Join-Path ([IO.Path]::GetDirectoryName($BridgeExe)) ('pi-subagent-' + [guid]::NewGuid().ToString('N') + '.exe')
-    & $compiler /nologo /target:exe ("/out:" + $staged) $BridgeSource
-    if ($LASTEXITCODE) { throw 'Unable to compile the AppContainer bridge' }
-    $packageSid = (& $staged --setup-profile | Out-String).Trim()
+    # 随包发放的 bridge 如果版本匹配就直接复用，不要求本机装 csc；
+    # 版本不匹配或文件缺失才重新编译。
+    if ($BridgeVersion -and (Test-Path -LiteralPath $BridgeExe)) {
+        $currentVersion = (& $BridgeExe --lease-version 2>$null | Out-String).Trim()
+        if (-not $LASTEXITCODE -and $currentVersion -eq $BridgeVersion) {
+            $reuse = $true
+            $bridge = $BridgeExe
+        }
+    }
+    if (-not $reuse) {
+        $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path -LiteralPath $compiler)) { $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
+        $staged = Join-Path ([IO.Path]::GetDirectoryName($BridgeExe)) ('pi-subagent-' + [guid]::NewGuid().ToString('N') + '.exe')
+        & $compiler /nologo /target:exe ("/out:" + $staged) $BridgeSource
+        if ($LASTEXITCODE) { throw 'Unable to compile the AppContainer bridge' }
+        $bridge = $staged
+    }
+    $packageSid = (& $bridge --setup-profile | Out-String).Trim()
     if ($LASTEXITCODE -or $packageSid -notmatch '^S-1-15-2-(\d+-){6}\d+$') { throw 'Unable to register the application profile' }
     $runtimeRoots = @(@($Tooling, $Extensions) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
     if ($runtimeRoots) {
         foreach ($root in $runtimeRoots) {
-            & $staged --setup-runtime $root
+            & $bridge --setup-runtime $root
             if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
         }
     }
@@ -81,7 +96,7 @@ try {
         $rule = Start-Process -FilePath $check -ArgumentList @('LoopbackExempt','-a',('-p='+$packageSid)) -Verb RunAs -Wait -PassThru -WindowStyle Hidden
         if ($rule.ExitCode) { throw 'Unable to enable local model endpoints for this package' }
     }
-    Install-File $staged $BridgeExe
+    if (-not $reuse) { Install-File $staged $BridgeExe }
     $config = [ordered]@{ bridge=$BridgeExe }
     if ($PersistTooling -and $Tooling) { $config.tooling = $Tooling }
     $utf8 = New-Object System.Text.UTF8Encoding($false)

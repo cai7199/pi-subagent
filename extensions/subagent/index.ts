@@ -1407,10 +1407,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	};
 
 	const setupCommand = {
-		description: "一键切换低权隔离（开→关，关→配置并开）",
+		description: "一键切换低权隔离（就绪→关闭，未就绪→配置并开）",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const mode = args.trim().toLowerCase();
-			const action = mode === "off" ? "off" : mode === "on" ? "install" : setupActionFor(readSubagentConfig().acl);
+			const report = await inspectLowPrivSetupAsync();
+			const action = mode === "off" ? "off" : mode === "on" ? "install" : setupActionFor(report.status);
 			if (action === "off") {
 				const off = disableLowPrivSetup();
 				notify(ctx.ui, off.line, "warning");

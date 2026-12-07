@@ -97,8 +97,8 @@ export function disableLowPrivSetup(): { ok: boolean; line: string } {
 }
 
 /** `/subagent-setup` 无参数时按当前开关决定动作。 */
-export function setupActionFor(acl: boolean): "off" | "install" {
-	return acl ? "off" : "install";
+export function setupActionFor(status: SetupStatus): "off" | "install" {
+	return status === "ready" ? "off" : "install";
 }
 
 export function formatSetupStatus(report: SetupReport): string {
@@ -118,7 +118,8 @@ export function buildSetupCommand(config: LowPrivRuntimeConfig | undefined): { f
 	const writeRoots = readSubagentConfig().writeRoots;
 	return { file: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", setupScriptPath(),
 		"-ConfigPath", lowPrivConfigFile(), "-BridgeSource", fileURLToPath(new URL("./native/lowpriv-bridge.cs", import.meta.url)),
-		"-BridgeExe", config?.bridgeExe ?? fileURLToPath(new URL("./native/lowpriv-bridge.exe", import.meta.url)), "-LogPath", setupLogPath(),
+		"-BridgeExe", config?.bridgeExe ?? fileURLToPath(new URL("./native/lowpriv-bridge.exe", import.meta.url)),
+		"-BridgeVersion", LOWPRIV_BRIDGE_VERSION, "-LogPath", setupLogPath(),
 		"-Extensions", fileURLToPath(new URL("../", import.meta.url)), ...(tooling ? ["-Tooling", tooling] : []), ...(config?.tooling ? ["-PersistTooling"] : []),
 		...(writeRoots.length ? ["-WriteRoots", ...writeRoots] : [])] };
 }
