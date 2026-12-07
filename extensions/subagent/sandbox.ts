@@ -620,22 +620,28 @@ const allowAnyArgs: ReadonlyRule = () => true;
 /** 去首尾引号：PowerShell 会把 `"--pre"` 当字面参数传给原生命令，查标志前先剥掉引号。 */
 const unquoteReadonlyToken = (token: string): string => token.replace(/^['"]+|['"]+$/g, "");
 
+/** `%G` 是 git 的签名状态占位符；`--format=%G?` 会像 `--show-signature` 一样调 gpg。
+ * 其余是写文件/改配置/启动外部程序（diff、textconv、filter、pager）的开关；git 长选项
+ * 允许唯一前缀缩写，所以按前缀拦。 */
+function gitDangerousArg(token: string): boolean {
+	const x = unquoteReadonlyToken(token);
+	const lower = x.toLowerCase();
+	// 不在这里拦 `-c`：子命令后的 `-c` 是 combined diff（只读）；全局 `git -c k=v`
+	// 会在 stripGitGlobalOptions 后把 `-c` 当子命令，`GIT_READONLY_SUBCOMMANDS` 自然拒掉。
+	return x.includes("%G") || x.startsWith("-o") || x.startsWith("-O") ||
+		lower.startsWith("--config") || lower.startsWith("--no-i") || lower === "--out" || lower.startsWith("--out=") ||
+		lower.startsWith("--open") || lower.startsWith("--ext-") || lower.startsWith("--text") ||
+		lower.startsWith("--filter") || lower.startsWith("--show-sig");
+}
+
 function readonlyGitAllowed(tokens: string[]): boolean {
 	const args = tokens.slice(1);
-	// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
+	// 全局 `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
 	// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
 	// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）。
 	// `-O<pager>` / `--open-files-in-pager=<pager>` 会让 git 启动任意原生程序（长选项还接受唯一前缀缩写），
 	// 实测 `git grep -O"cmd /c calc" foo` 能过闸，按前缀一并拒。
-	if (args.some((t) => {
-		const x = unquoteReadonlyToken(t);
-		const lower = x.toLowerCase();
-		// git 的长选项接受唯一前缀缩写，所以按前缀拦：`--ext-d`、`--textc`、`--out` 等。
-		return x.startsWith("-c") || x.startsWith("-o") || x.startsWith("-O") ||
-			lower.startsWith("--config") || lower.startsWith("--no-i") || lower === "--out" || lower.startsWith("--out=") ||
-			lower.startsWith("--open") || lower.startsWith("--ext-") || lower.startsWith("--text") ||
-			lower.startsWith("--filter") || lower.startsWith("--show-sig");
-	})) return false;
+	if (args.some(gitDangerousArg)) return false;
 	// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
 	// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
 	const tail = stripGitGlobalOptions(args);
@@ -706,12 +712,12 @@ const READONLY_SCRIPTBLOCK_CMDLETS = new Set([
 ]);
 
 /** git 全局选项：子命令校验前先剥离。`-C <path>` 吃掉后一路径参数（`git -C E:\repo log` 这类仓外查询的写法，
- * 实测 explorer 只能逐文件 read 超时）；其余四个都是无参布尔开关。剥离后仍走子命令 + 写类标志校验，
+ * 实测 explorer 只能逐文件 read 超时）；其余三个都是无参布尔开关。剥离后仍走子命令 + 写类标志校验，
  * `-c`/`--config`、`-o`/`--output` 等写意图由前扫先拦，不进剥离表。 */
 const GIT_GLOBAL_OPTIONS: { flags: string[]; withArg: boolean }[] = [
 	{ flags: ["-C", "--work-tree"], withArg: true },
 	{ flags: ["--no-pager"], withArg: false },
-	{ flags: ["--paginate"], withArg: false },
+	// 不放 --paginate：它强制启用 core.pager，仓库配置里可以藏任意外部程序。
 	{ flags: ["--no-optional-locks"], withArg: false },
 	{ flags: ["--literal-pathspecs"], withArg: false },
 ];
@@ -719,8 +725,9 @@ const GIT_GLOBAL_OPTIONS: { flags: string[]; withArg: boolean }[] = [
 function stripGitGlobalOptions(args: string[]): string[] {
 	let i = 0;
 	for (; i < args.length; ) {
-		const raw = args[i].replace(/^['"']+|['"']+$/g, "").toLowerCase();
-		const opt = GIT_GLOBAL_OPTIONS.find((o) => o.flags.some((f) => f.toLowerCase() === raw));
+		// 短选项大小写敏感：`-C` 是仓库路径，`-c` 是 config 覆盖，不能混。
+		const raw = args[i].replace(/^['"']+|['"']+$/g, "");
+		const opt = GIT_GLOBAL_OPTIONS.find((o) => o.flags.includes(raw));
 		if (!opt) break;
 		i += opt.withArg ? 2 : 1; // 带参选项吃掉后一路径；无参开关只跳自己
 	}
