@@ -25,8 +25,8 @@ function Install-File([string]$Source, [string]$Destination) {
 try {
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ConfigPath)) | Out-Null
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($BridgeExe)) | Out-Null
-    # 随包发放的 bridge 如果版本匹配就直接复用，不要求本机装 csc；
-    # 版本不匹配或文件缺失才重新编译。
+    # Reuse the shipped bridge when its version matches; csc is not required.
+    # Otherwise compile a fresh binary.
     if ($BridgeVersion -and (Test-Path -LiteralPath $BridgeExe)) {
         $currentVersion = (& $BridgeExe --lease-version 2>$null | Out-String).Trim()
         if (-not $LASTEXITCODE -and $currentVersion -eq $BridgeVersion) {
@@ -51,8 +51,8 @@ try {
             if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
         }
     }
-    # 读全开：授用户目录与固定盘根的只读+穿越，写仍只走 WriteRoots。
-    # 盘根 ACL 需要管理员；普通用户目录的 ACE 也放进同一个提权脚本，减少 UAC 次数。
+    # Read-all: grant read/traverse on the user profile and fixed drive roots; writes still go through WriteRoots only.
+    # Drive-root ACLs need admin; the user profile grant is batched into the same elevated script to avoid extra UAC prompts.
     $readAll = @($env:USERPROFILE)
     $readAll += @([System.IO.DriveInfo]::GetDrives() |
         Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady } |
@@ -84,7 +84,7 @@ try {
     if ($WriteRoots) {
         foreach ($root in $WriteRoots) {
             if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
-            # 显式写根：一次性递归授 M（含子树）；运行时只加根，新文件靠继承。
+            # Explicit write roots: grant M recursively once; runtime only adds the root and relies on inheritance.
             & icacls $root /grant ('*' + $packageSid + ':(OI)(CI)M') /T | Out-Null
             if ($LASTEXITCODE) { throw ('Unable to grant write access: ' + $root) }
         }
