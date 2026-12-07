@@ -631,6 +631,8 @@ function gitDangerousArg(token: string): boolean {
 
 function readonlyGitAllowed(tokens: string[]): boolean {
 	const args = tokens.slice(1);
+	// `git --version` / `git version` 是纯读；它们没有子命令，走不进下面的白名单。
+	if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) return true;
 	// 全局 `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
 	// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
 	// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）。
@@ -650,7 +652,9 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 		case "tag": return refSafe && gitTagArgAllowed(third);
 		case "remote": return gitRemoteArgAllowed(third);
 		case "worktree": return third === "list";
-		case "stash": return third === "list";
+		case "stash": return third === "list" || third === "show";
+		case "reflog": return third === "" || third === "show" || third === "exists" || third.startsWith("-");
+		case "notes": return third === "" || third === "list" || third === "show";
 		default: return true;
 	}
 }
@@ -803,8 +807,8 @@ function stripGitGlobalOptions(args: string[]): string[] {
 /** git 只读子命令；branch/tag/remote/worktree/stash 再校验第三 token（两段式组合） */
 const GIT_READONLY_SUBCOMMANDS = new Set([
 	"status", "log", "show", "diff", "diff-tree", "merge-base", "show-ref", "grep", "ls-files", "ls-tree", "rev-parse",
-	"cat-file", "blame", "describe", "shortlog",
-	"branch", "tag", "remote", "worktree", "stash",
+	"cat-file", "blame", "describe", "shortlog", "rev-list", "name-rev", "for-each-ref", "check-ignore", "check-attr", "count-objects", "verify-pack", "version",
+	"branch", "tag", "remote", "worktree", "stash", "reflog", "notes",
 ]);
 function gitBranchArgAllowed(third: string): boolean {
 	if (third === "") return true;
