@@ -630,6 +630,7 @@ function gitDangerousArg(token: string): boolean {
 	// 会在 stripGitGlobalOptions 后把 `-c` 当子命令，`GIT_READONLY_SUBCOMMANDS` 自然拒掉。
 	return x.includes("%G") || x.startsWith("-o") || x.startsWith("-O") ||
 		lower.startsWith("--config") || lower.startsWith("--no-i") || lower === "--out" || lower.startsWith("--out=") ||
+		lower === "--output" || lower.startsWith("--output=") ||
 		lower.startsWith("--open") || lower.startsWith("--ext-") || lower.startsWith("--text") ||
 		lower.startsWith("--filter") || lower.startsWith("--show-sig");
 }
@@ -662,12 +663,15 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 
 function readonlyRgAllowed(tokens: string[]): boolean {
 	// `-z` / `--search-zip` 会让 ripgrep 调外部解压器（gzip/xz/zstd 等）；
+	// `--pre`/`--pre-glob`/`--replace`/`--output` 是 rg 家族自己的执行/写开关。
 	// 短选项可能簇写（-rz、-nz），按簇检测。`--` 之后的 token 是路径/模式，不再当选项。
 	let endOfOptions = false;
 	for (const t of tokens.slice(1)) {
 		const x = unquoteReadonlyToken(t);
 		if (x === "--") { endOfOptions = true; continue; }
 		if (endOfOptions) continue;
+		const lower = x.toLowerCase();
+		if (/^--(?:pre|pre-glob|replace|output)(?:=|$)/.test(lower)) return false;
 		if (x === "--search-zip" || x.startsWith("--search-zip=") || /^-[a-zA-Z]*z[a-zA-Z]*$/.test(x)) return false;
 	}
 	return true;
@@ -791,8 +795,6 @@ function gitRefWriteFlag(token: string): boolean {
 }
 /** D4：重定向 / 命令替换 / 内联执行——“一条只读命令顺手写出一个文件”的经典口子 */
 const READONLY_REDIRECT = />{1,2}|<|\$\(|`/;
-/** PLAN §8：--output/--pre/--replace/--pre-glob 能藏写意图在只读命令里（rg 家族） */
-const READONLY_WRITE_FLAG = /^--(pre|pre-glob|replace|output)(=|$)/i;
 
 /** 组后尾巴的语法：二元运算符 + 表达式序列；表达式可由一元 `-not`/`!`/`-bnot`/`-`/`+` 前缀 + 原子组成。
  * 原子只接受引号字符串、变量（可带属性/索引）、数字、已校验的括号组；裸词、方法调用、cast 一律无 token。
@@ -886,9 +888,6 @@ function readonlySegmentAllowed(segment: string): boolean {
 			if (/^["']/.test(token)) continue;
 			if (/[$@]|scriptblock/i.test(token)) return false;
 		}
-	}
-	for (const token of tokens.slice(1)) {
-		if (READONLY_WRITE_FLAG.test(unquoteReadonlyToken(token))) return false;
 	}
 	return rule(tokens);
 }
