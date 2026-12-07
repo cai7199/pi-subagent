@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 — 2026-12-07
+
+### Fixed
+
+- Subagent children that load `billion-context` no longer exit at startup under the Node permission model: the child's bili sessions directory now points into the task directory instead of `%USERPROFILE%\.local\share`, which is outside `--allow-fs-write`. The failure surfaced as `child process exited (exit=1)` with `ERR_ACCESS_DENIED` on `billion-context\sessions\index.db`.
+
 ## 0.1.7 — 2026-12-07
 
 ### Fixed

@@ -656,6 +656,10 @@ export function buildWorkerSpawn(input: WorkerSpawnInput): WorkerSpawnPlan {
 	// （`npm view` 直接失败，worker 只能自己清 NODE_OPTIONS 绕）。
 	// 指到 taskDir 下：权限面不扩大，缓存随任务目录一起清掉。
 	if (taskDir) env.NPM_CONFIG_CACHE = join(taskDir, ".npm-cache");
+	// billion-context 的会话库默认落 %USERPROFILE%/.local/share，permission model 不允许写；
+	// 指到 taskDir 下：子代理自己的 ACP 状态随任务目录清掉，也不与父会话的库抢锁。
+	// 显式设置的 BILI_SESSIONS_DIR 优先（继承父进程 env）。
+	if (taskDir && !env.BILI_SESSIONS_DIR) env.BILI_SESSIONS_DIR = join(taskDir, "bili-sessions");
 	// net-gate：父进程 resolveNetSpawn 把闸门脚本绝对路径写进 env，这里只负责挂 preload。
 	// 走 NODE_OPTIONS 是为了让 Node 后代（worker_threads / fork / node --test）一并继承；
 	// 非 Node 子进程不认这个选项，也就拦不住（边界见 net-gate.cjs 头注释）。
