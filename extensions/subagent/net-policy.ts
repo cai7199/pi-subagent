@@ -41,6 +41,23 @@ export function defaultNetConfigPath(): string {
 	return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "config", "subagent-network.json");
 }
 
+/** 配置路径：SUBAGENT_NET_CONFIG（绝对路径，或按 process.cwd() 解析）优先，否则默认位置 */
+function configPathOf(env: NodeJS.ProcessEnv): string {
+	const configured = asString(env.SUBAGENT_NET_CONFIG);
+	return configured
+		? (isAbsolute(configured) ? configured : resolve(process.cwd(), configured))
+		: defaultNetConfigPath();
+}
+
+/**
+ * 派发时预检：只解析配置、不写快照。配置坏了在创建任务目录之前就拒绝，
+ * 不让任务先进队列、再异步 fail。写快照仍由 resolveNetSpawn 在启动时做（它需要 taskDir）。
+ */
+export function preflightNetPolicy(env: NodeJS.ProcessEnv = process.env): { mode: NetMode; error?: string } {
+	const policy = loadNetPolicy(configPathOf(env));
+	return policy.error ? { mode: policy.mode, error: `网络策略配置无效：${policy.error}` } : { mode: policy.mode };
+}
+
 /** 闸门脚本位置（交给 rpc.ts 拼进 NODE_OPTIONS） */
 export function netGatePath(): string {
 	return fileURLToPath(new URL("./net-gate.cjs", import.meta.url));
@@ -286,9 +303,7 @@ function proxyEnvFrom(urls: readonly string[], noProxy: readonly string[]): Reco
  */
 export function resolveNetSpawn(input: NetSpawnInput): NetSpawnResult {
 	const env = input.env ?? process.env;
-	const configured = asString(env.SUBAGENT_NET_CONFIG);
-	const configPath = configured ? (isAbsolute(configured) ? configured : resolve(process.cwd(), configured)) : defaultNetConfigPath();
-	const policy = loadNetPolicy(configPath);
+	const policy = loadNetPolicy(configPathOf(env));
 	if (policy.error) return { mode: "error", error: `网络策略配置无效：${policy.error}` };
 	if (policy.mode === "inherit" || !policy.snapshot) return { mode: "inherit" };
 

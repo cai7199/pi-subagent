@@ -53,6 +53,7 @@ export function widgetRows(order: readonly string[], tasks: ReadonlyMap<string, 
 			// 与 subagent_ops(status) 同一 startedAt > 0 守卫：坏 meta（startedAt=0）时 elapsed 记 0，防 now-0 出几十亿秒
 			elapsedMs: rt.startedAt > 0 ? (rt.endedAt ?? now) - rt.startedAt : 0,
 			asking: rt.meta.pending?.question,
+			isolation: rt.meta.isolation,
 		});
 	}
 	return rows;
@@ -63,7 +64,7 @@ export function widgetRows(order: readonly string[], tasks: ReadonlyMap<string, 
  * 开着秒表的场景在浮层详情页，那里自己按秒刷新。 */
 export function widgetSignature(rows: WidgetRow[]): string {
 	return rows
-		.map((row) => `${row.agent}|${row.state}|${row.model ?? ""}|${row.effort ?? ""}|${row.tool ?? ""}|${row.asking ?? ""}`)
+		.map((row) => `${row.agent}|${row.state}|${row.model ?? ""}|${row.effort ?? ""}|${row.tool ?? ""}|${row.asking ?? ""}|${row.isolation ?? ""}`)
 		.join("\n");
 }
 

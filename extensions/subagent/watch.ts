@@ -25,6 +25,7 @@ import type { Theme } from "../lib/host.ts";
 type ThemeColor = Parameters<Theme["fg"]>[0];
 
 import { MODEL_MIN, formatElapsed, modelTag } from "./widget.ts";
+import { ISOLATION_META, type TaskIsolation } from "./types.ts";
 import { plainWidth, stripAnsi, truncateAnsiSafe, wrapAnsi } from "../lib/ansi-width.ts";
 
 // ── 终端小工具 ────────────────────────────────────────────
@@ -161,6 +162,8 @@ export interface WatchTask {
 	elapsedMs: number;
 	tool?: string;
 	asking?: string;
+	/** 实际隔离档；queued/恢复前可能没有 */
+	isolation?: TaskIsolation;
 }
 
 /** 数据源：由 index.ts 注入，避免 watch.ts 依赖任务表 */
@@ -557,15 +560,18 @@ export class WatchOverlay {
 			const start = Math.max(0, Math.min(this.selected - Math.floor(rows / 2), this.tasks.length - rows));
 			const visible = this.tasks.slice(start, start + rows);
 			const lines: string[] = [];
-			// 固定列：前导空格+标记 3 + agent 10 + state 8 + 耗时 6 = 27
+			// 固定列：前导空格+标记 3 + agent 10 + state 8 + 耗时 6 + 隔离档 4 = 31
 			// taskId 是内部键（cancel/resume 用），屏幕上一律不出现：用户认的是名字与状态。
-			const HEAD = 3 + 10 + 8 + 6;
+			const HEAD = 3 + 10 + 8 + 6 + 4;
 			visible.forEach((task, i) => {
 				const index = start + i;
 				const marker = index === this.selected ? th.fg("accent", "▶ ") : "  ";
 				const stateColor = stateColorFor(task.state);
 				const state = th.fg(stateColor, task.state.padEnd(8));
 				const time = th.fg("dim", formatElapsed(task.elapsedMs).padStart(6));
+				// 固定 4 列：os=低权 ACL，txt=纯文本闸，rw=可写，- = 尚未 spawn/恢复前未知。
+				const modeLabel = task.isolation ? ISOLATION_META[task.isolation].short : "-";
+				const mode = ` ${th.fg("dim", padTo(modeLabel, 3))}`;
 				// 模型列：detail 先留足位置，模型再长也只截自己
 				const tag = modelTag(task);
 				const tagRoom = tag ? Math.min(TAG_WIDTH, inner - HEAD - 16) : 0;
@@ -573,7 +579,7 @@ export class WatchOverlay {
 				const tagCell = tagText ? `  ${th.fg("dim", tagText)}` : "";
 				const used = HEAD + (tagText ? widthOf(tagText) + 2 : 0) + 2;
 				const detail = task.asking ? `awaiting answer: ${task.asking}` : (task.tool ?? "");
-				const body = ` ${marker}${th.fg("accent", padTo(task.agent, 10))}${state}${time}${tagCell}`;
+				const body = ` ${marker}${th.fg("accent", padTo(task.agent, 10))}${state}${time}${mode}${tagCell}`;
 				// 只剩一两个字符的位置就不给 detail：一个孤零零的省略号比空白更像故障
 				const room = inner - used;
 				lines.push(room >= 6 ? `${body}  ${clipTo(detail, room)}` : body);
@@ -605,10 +611,11 @@ export class WatchOverlay {
 		// 标题带模型：窄面板放不下时先舍模型；following 描述的是自动贴底，必须留住
 		const tag = modelTag(task);
 		const where = this.tasks.length > 1 ? `${this.selected + 1}/${this.tasks.length} ` : "";
+		const modeLabel = task.isolation ? ISOLATION_META[task.isolation].long : "";
 		const plain = (withTag: boolean) =>
-			`${where}${task.agent} ${task.state}${withTag && tag ? ` ${tag}` : ""} ${formatElapsed(task.elapsedMs)}${pos}`;
+			`${where}${task.agent} ${task.state}${withTag && tag ? ` ${tag}` : ""} ${formatElapsed(task.elapsedMs)}${modeLabel ? ` ${modeLabel}` : ""}${pos}`;
 		const showTag = Boolean(tag) && widthOf(` ${plain(true)}`) <= inner;
-		const title = `${where ? th.fg("dim", where) : ""}${task.agent} ${th.fg(task.state === "done" ? "success" : "warning", task.state)}${showTag ? ` ${th.fg("dim", tag)}` : ""} ${th.fg("dim", formatElapsed(task.elapsedMs))}${pos}`;
+		const title = `${where ? th.fg("dim", where) : ""}${task.agent} ${th.fg(task.state === "done" ? "success" : "warning", task.state)}${showTag ? ` ${th.fg("dim", tag)}` : ""} ${th.fg("dim", formatElapsed(task.elapsedMs))}${modeLabel ? ` ${th.fg("dim", modeLabel)}` : ""}${pos}`;
 		// 左右键换任务只在详情页：列表一屏就放得下
 		const hint = this.tasks.length > 1 ? "↑↓ scroll · ←→ switch · esc back" : "↑↓ scroll · esc back";
 		return this.frame(width, lines, title, hint);

@@ -25,7 +25,7 @@ export type FsKind = "ntfs" | "refs" | "other" | "unknown";
 
 export interface GuardReport {
 	fs: FsKind;
-	acl: "enforced" | `skipped:${string}` | "failed";
+	acl: "task-token" | "enforced" | `skipped:${string}` | "failed";
 	permission: "on" | "off";
 	deps: string | undefined;
 }
@@ -199,7 +199,7 @@ export function probeVolumeFsCached(dir: string, run: Runner): string | undefine
 }
 
 /** 卷名 → 类别：NTFS/ReFS 可挂 ACL；exFAT/FAT* 已知无 ACL；其余（含探测失败）unknown。 */
-function classifyFs(name: string | undefined): FsKind {
+export function classifyVolumeFs(name: string | undefined): FsKind {
 	const n = name?.toLowerCase();
 	if (n === "ntfs") return "ntfs";
 	if (n === "refs") return "refs";
@@ -212,12 +212,18 @@ function classifyFs(name: string | undefined): FsKind {
  * 命令失败或无法识别 → "unknown"。run 是注入的命令执行器，测试用假 runner。
  */
 export function detectVolumeFs(dir: string, run: Runner): FsKind {
-	return classifyFs(probeVolumeFs(dir, run));
+	return classifyVolumeFs(probeVolumeFs(dir, run));
 }
 
 /**
+ * 依赖树 deny 只拒写/删除/改 ACL/夺所有权，不拒读。
+ * 不能用泛型 (W,D)：VM 实测它会带上 Synchronize/READ_CONTROL，连父用户读 package.json 都 EPERM。
+ */
+const DEPS_DENY_RIGHTS = "(OI)(CI)(WD,AD,DE,DC,WDAC,WO)";
+
+/**
  * icacls 施加 OS 级只读：先清掉 target 上的既有 deny（/remove:d，防重复叠加），
- * 再加 /deny (OI)(CI)(W,D)——只拒写与删除，读不受影响。
+ * 再加 /deny (OI)(CI)(WD,AD,DE,DC,WDAC,WO)——只拒写/删除/改 ACL，读不受影响。
  * 第一条无论成败都继续；第二条 status===0 才返回 true。任何异常吞掉返回 false，不抛。
  *
  * 已知边界：以管理员身份运行时，Administrators 组的全控权限可能绕过对当前用户的
@@ -226,7 +232,7 @@ export function detectVolumeFs(dir: string, run: Runner): FsKind {
 export function applyAclDeny(dir: string, user: string, run: Runner): boolean {
 	try {
 		run("icacls", [dir, "/remove:d", user]);
-		const res = run("icacls", [dir, "/deny", `${user}:(OI)(CI)(W,D)`]);
+		const res = run("icacls", [dir, "/deny", `${user}:${DEPS_DENY_RIGHTS}`]);
 		return res.status === 0;
 	} catch {
 		return false;
@@ -261,7 +267,7 @@ export function guardReport(opts: GuardReportOpts): GuardReport {
 	const env = opts.env ?? process.env;
 	// 一次探测同时给出类别与卷名：other 分支的 skipped:<卷名> 不必二次探测（旧版会重复跑一遍 fsutil）。
 	const volumeName = probeVolumeFsCached(opts.dir, opts.run);
-	const fs = classifyFs(volumeName);
+	const fs = classifyVolumeFs(volumeName);
 	let acl: GuardReport["acl"];
 	if ((env?.SUBAGENT_DEPS_GUARD ?? "").toLowerCase() === "off") {
 		acl = "skipped:disabled";
@@ -298,7 +304,7 @@ export function formatGuardLine(report: GuardReport): string {
 export function parseGuardLine(text: string): GuardReport | undefined {
 	const first = (text.split(/\r?\n/)[0] ?? "").trim();
 	const m = first.match(
-		/^deps-guard\s+fs=(ntfs|refs|other|unknown)\s+acl=(enforced|failed|skipped:[a-z0-9]+)\s+permission=(on|off)$/,
+		/^deps-guard\s+fs=(ntfs|refs|other|unknown)\s+acl=(task-token|enforced|failed|skipped:[a-z0-9]+)\s+permission=(on|off)$/,
 	);
 	if (!m) return undefined;
 	return {
@@ -327,7 +333,7 @@ const noticedAclSessions = new Set<string>();
  */
 export function aclUnavailableNotice(report: GuardReport, sessionKey: string): string | undefined {
 	const token = report.acl;
-	if (token === "skipped:disabled" || token === "skipped:managed" || token === "skipped:readonly-agent" || !token.startsWith("skipped:")) return undefined;
+	if (token === "skipped:disabled" || token === "skipped:managed" || token === "skipped:command" || token === "skipped:readonly-agent" || !token.startsWith("skipped:")) return undefined;
 	if (noticedAclSessions.has(sessionKey)) return undefined;
 	noticedAclSessions.add(sessionKey);
 	return `deps-guard：本卷 ACL 兜底不可用（${token}），仅文本闸 + fs 白名单生效`;

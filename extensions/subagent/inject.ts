@@ -1,7 +1,7 @@
 /**
  * 完成推送：把子代理结果注入主会话。
  *
- * - `customType` 按 agent 区分：`subagent-explorer` / `subagent-worker` / `subagent-reviewer`
+ * - `customType` 按 agent 区分：`subagent-explorer` / `subagent-worker` / `subagent-reviewer`；`/subagent-prune` 的模型提示词用 `subagent-prune`
  * - 终态/补投递回执首行是 `<subagent id="…" agent="…" state="…">` 标签（`formatHeader`，可带可选 `attempt` / `nudged` 属性）；重跑记录在正文 `<fallback>` 段
  * - `=== subagent <id> · …` 纯文本风格仅用于 asks 提问块的首行（文案在 contract.ts §8 的 `composeAskingInjection`，本文件只负责渲染）
  * - 正文 ≤ 2KB，超出裁切并给落盘路径
@@ -27,7 +27,7 @@ export const INJECT_LIMIT = 2000;
 /** 整条注入消息的硬件上限：summary 无上限，所以总长由这里兜底 */
 export const INJECT_HARD_LIMIT = 20000;
 
-export type InjectKind = "subagent-explorer" | "subagent-worker" | "subagent-reviewer";
+export type InjectKind = "subagent-explorer" | "subagent-worker" | "subagent-reviewer" | "subagent-prune";
 
 export function customTypeOf(agent: string): InjectKind {
 	if (agent === "explorer") return "subagent-explorer";

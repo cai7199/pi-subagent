@@ -22,6 +22,8 @@ interface Lease {
 }
 
 const leaseDir = (): string => join(tmpdir(), "pi-acl-lease");
+/** 依赖树 deny 只拒写/删除/改 ACL/夺所有权；泛型 (W,D) 会连读一起拒，见 os-acl.ts 的 VM 证据。 */
+const DEPS_DENY_RIGHTS = "(OI)(CI)(WD,AD,DE,DC,WDAC,WO)";
 
 const leaseFile = (depsDir: string): string =>
 	join(leaseDir(), createHash("sha1").update(depsDir.toLowerCase()).digest("hex").slice(0, 16) + ".json");
@@ -74,7 +76,7 @@ export function acquireAclLease(opts: { depsDir: string; user: string; run: Runn
 			/* 清理旧条目失败不阻断：下一条 /deny 仍会尝试 */
 		}
 		try {
-			ok = opts.run("icacls", [opts.depsDir, "/deny", `${opts.user}:(OI)(CI)(W,D)`]).status === 0;
+			ok = opts.run("icacls", [opts.depsDir, "/deny", `${opts.user}:${DEPS_DENY_RIGHTS}`]).status === 0;
 		} catch {
 			ok = false;
 		}

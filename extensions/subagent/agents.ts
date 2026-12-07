@@ -13,6 +13,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "../lib/host.ts";
 import type { AgentLoadIssue, AgentSpec } from "./types.ts";
+import { lowPrivRoleFor } from "./isolation-capability.ts";
 import { BUILTIN_AGENT_SOURCES } from "./contract.ts";
 import { SOFT_NUDGE_RATIO as DEFAULT_SOFT_NUDGE_RATIO } from "./monitor.ts";
 
@@ -197,7 +198,7 @@ const AGENT_FRONTMATTER_KEY_DOCS: ReadonlyArray<{ key: string; doc: string }> = 
 	{ key: "context", doc: "none / all; unset = none" },
 	{ key: "timeout", doc: `seconds; unset = ${DEFAULT_TIMEOUT_MS / 1000}` },
 	{ key: "maxoutput", doc: `positive number; unset = ${DEFAULT_MAX_OUTPUT}` },
-	{ key: "worktree", doc: "true / false; unset = false" },
+	{ key: "worktree", doc: "true / false; mandatory for write agents" },
 	{ key: "shell", doc: "readonly / write; unset = write" },
 	{ key: "soft-nudge", doc: `on/off words, or a decimal in (0,1); off/0 disables; unset = ${DEFAULT_SOFT_NUDGE_RATIO}` },
 ];
@@ -282,6 +283,7 @@ export function parseAgentSpec(name: string, source: string, file: string, origi
 	if (shellRaw && shellRaw !== "readonly" && shellRaw !== "write") {
 		throw new Error(`agent "${name}" has an invalid shell=${shellRaw} (allowed: readonly/write; unset = write)`);
 	}
+	const readOnly = lowPrivRoleFor(shellRaw, name) !== "worker";
 	// 缺省 50%：不写也催。要关就显式写 off / false / no / 0
 	const softNudgeRaw = (data["soft-nudge"] ?? "").trim().toLowerCase();
 	let softNudgeRatio: number | undefined = DEFAULT_SOFT_NUDGE_RATIO;
@@ -305,14 +307,14 @@ export function parseAgentSpec(name: string, source: string, file: string, origi
 		body,
 		model: data.model?.trim() || undefined,
 		thinking: thinking || undefined,
-		shell: shellRaw === "readonly" || shellRaw === "write" ? shellRaw : undefined,
+		shell: readOnly ? "readonly" : shellRaw === "write" ? "write" : undefined,
 		tools: splitList(data.tools),
 		extensions: splitList(data.extensions),
 		skills,
 		skillsAll,
 		contextFiles: CONTEXT_ON.has(contextRaw),
 		timeoutMs,
-		worktree: worktreeRaw === "true" || worktreeRaw === "on" || worktreeRaw === "yes",
+		worktree: !readOnly || worktreeRaw === "true" || worktreeRaw === "on" || worktreeRaw === "yes",
 		softNudgeRatio,
 		maxOutput: Number.isFinite(maxOutputRaw) && maxOutputRaw > 0 ? maxOutputRaw : DEFAULT_MAX_OUTPUT,
 	};

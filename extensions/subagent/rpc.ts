@@ -8,14 +8,17 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { depsDirOfCli, formatGuardLine, guardReport, releasesRootOf, resolveDepsDir, type Runner } from "./deps-guard.ts";
-import { releaseAclLease, releaseStaleLeases } from "./acl-lease.ts";
+import { join, resolve } from "node:path";
+import { checkDepsTree, depsDirOfCli, formatGuardLine, guardReport, releasesRootOf, resolveDepsDir, type GuardReport, type Runner } from "./deps-guard.ts";
+import { releaseStaleLeases } from "./acl-lease.ts";
+import { lowPrivRoleFor, type IsolationRole } from "./isolation-capability.ts";
+import { isLowPrivFallback, lowPrivConfigFromEnv, prepareLowPrivSpawn, type LowPrivPrepared } from "./lowpriv-runtime.ts";
 import { SUBAGENT_ENV_KEY } from "../lib/identity.ts";
 import { NET_ENV } from "./net-policy.ts";
 import { looksLikeReusedPid, processStartTimeMs } from "./state.ts";
+import type { TaskIsolation } from "./types.ts";
 
 /**
  * 子进程是 `--mode rpc`，`message_update` 是逐 token 发的：一个任务每秒几百行，
@@ -36,7 +39,63 @@ export interface SpawnChildOptions {
 	cli: string;
 	args: string[];
 	cwd: string;
+	/** worker 的原仓库根：低权 worker 的只读 target；不是可写 worktree。 */
+	repo?: string;
 	env?: NodeJS.ProcessEnv;
+}
+
+/** 一次 spawn 的 argv/env 计划：spawnChild 只构造一次，重试与守卫报告共用。 */
+function planFor(opts: SpawnChildOptions): WorkerSpawnPlan {
+	return buildWorkerSpawn({ args: [opts.cli, ...opts.args], env: opts.env ?? process.env });
+}
+
+/** 依赖树变化提示：每个 spawnChild 算一次（重试共用），首次只写快照不报。 */
+function depsNoticeOf(plan: WorkerSpawnPlan): string | undefined {
+	if (!plan.depsDir || String(plan.env.SUBAGENT_DEPS_GUARD ?? "on").trim().toLowerCase() === "off") return undefined;
+	try {
+		return checkDepsTree({ nodeModules: plan.depsDir }).notice;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 本次 spawn 的启动决策：低权可用性只在这里判一次，ChildHandle 只按结果启动。 */
+export type LaunchDecision =
+	| { kind: "acl"; role: IsolationRole; isolation: "os-readonly" | "os-write"; prepared: LowPrivPrepared }
+	| { kind: "fallback"; role: IsolationRole; isolation: "command-guard" | "text-only"; reason: string }
+	| { kind: "plain"; isolation: "write" };
+
+export interface LaunchDecisionInput {
+	plan: WorkerSpawnPlan;
+	cwd: string;
+	repo?: string;
+	env: NodeJS.ProcessEnv;
+	/** ACL 启动失败后的重试：直接走 fallback，不再试探低权。 */
+	retryReason?: string;
+}
+
+/** 唯一的低权可用性判断：无角色 → plain；重试/无配置/权限类异常 → fallback；其余错误抛出。 */
+export function decideLaunch(input: LaunchDecisionInput): LaunchDecision {
+	const { plan, env, cwd } = input;
+	const role = lowPrivRoleFor(String(env.SUBAGENT_SHELL ?? ""), String(env[SUBAGENT_ENV_KEY] ?? ""));
+	if (!role) return { kind: "plain", isolation: "write" };
+	if (role === "worker" && (!input.repo || !plan.taskDir || !env.SUBAGENT_WORKTREE
+		|| resolve(env.SUBAGENT_WORKTREE).toLowerCase() !== resolve(plan.taskDir, "worktree").toLowerCase()
+		|| resolve(cwd).toLowerCase() !== resolve(env.SUBAGENT_WORKTREE).toLowerCase()
+		|| realpathSync.native(env.SUBAGENT_WORKTREE).toLowerCase() !== resolve(realpathSync.native(plan.taskDir), "worktree").toLowerCase())) {
+		throw new Error("write agent requires its dispatched worktree");
+	}
+	const fallbackIsolation = role === "worker" ? "command-guard" as const : "text-only" as const;
+	if (input.retryReason) return { kind: "fallback", role, isolation: fallbackIsolation, reason: input.retryReason };
+	const lowPriv = process.platform === "win32" ? lowPrivConfigFromEnv({ ...process.env, ...env }) : undefined;
+	if (!lowPriv) return { kind: "fallback", role, isolation: fallbackIsolation, reason: "Windows ACL isolation is unavailable or disabled" };
+	try {
+		const prepared = prepareLowPrivSpawn({ plan, cwd, role, config: lowPriv, repo: input.repo, worktree: env.SUBAGENT_WORKTREE });
+		return { kind: "acl", role, isolation: role === "worker" ? "os-write" : "os-readonly", prepared };
+	} catch (error) {
+		if (!isLowPrivFallback(error)) throw error;
+		return { kind: "fallback", role, isolation: fallbackIsolation, reason: error instanceof Error ? error.message : String(error) };
+	}
 }
 
 export interface RpcResponse {
@@ -55,6 +114,14 @@ class ChildHandle extends EventEmitter {
 	private seq = 0;
 	private readonly pending = new Map<string, (res: RpcResponse | undefined) => void>();
 
+	/** 本次 spawn 实际使用的隔离档；显示/审计用，不是安全判据。 */
+	readonly isolation: TaskIsolation;
+	readonly isolationReason?: string;
+	readonly nativeStart?: Promise<string | undefined>;
+	/** 本次 spawn 的守卫报告：构造时算一次，UI 提示直接读内存，不再回读 paths.log。 */
+	readonly guardReport?: GuardReport;
+	/** 依赖树变化提示：每个 spawnChild 算一次（重试共用），首次只写快照不报。 */
+	readonly depsNotice?: string;
 	lastText = "";
 	outTokens = 0;
 	/** 最后一轮的上下文大小（含 cacheRead），不是累加值 */
@@ -69,56 +136,97 @@ class ChildHandle extends EventEmitter {
 	agentEndCount = 0;
 	exitCode: number | null = null;
 	exitSignal: string | null = null;
-	/** 本次 spawn 守卫的依赖树；子进程退出时要归还 ACL 租约，否则 pi 自己升级会被 deny 拦住 */
-	depsDir: string | undefined;
+	private lowPrivCleanup: ((abnormal?: boolean) => Promise<void>) | undefined;
+	private stdinBroken = false;
 	stderrTail = "";
 
 	readonly exited: Promise<number | null>;
 	/** 子进程回第一句 `get_state` = 已就绪 */
 	readonly ready: Promise<boolean>;
 
-	constructor(opts: SpawnChildOptions) {
+	constructor(opts: SpawnChildOptions, fallbackReason?: string, plan = planFor(opts), depsNotice?: string) {
 		super();
 		// 03：argv/env 统一由 buildWorkerSpawn 构造（permission model 白名单 + PI_RELEASES），
 		// 守卫报告行落 <taskDir>/paths.log 首行；两者失败都不影响 spawn 本身
-		const plan = buildWorkerSpawn({ args: [opts.cli, ...opts.args], env: opts.env ?? process.env });
-		writeGuardLine(plan);
-		this.depsDir = plan.depsDir;
-		this.child = spawn(process.execPath, plan.args, {
-			cwd: opts.cwd,
-			env: plan.env,
-			stdio: ["pipe", "pipe", "pipe"],
-			windowsHide: true,
-		});
+		const env = opts.env ?? process.env;
+		const decision = decideLaunch({ plan, cwd: opts.cwd, repo: opts.repo, env, retryReason: fallbackReason });
+		this.isolation = decision.isolation;
+		if (decision.kind === "fallback") {
+			plan.env.SUBAGENT_SHELL = decision.role === "worker" ? "write" : "readonly";
+			this.isolationReason = decision.reason;
+		}
+		this.guardReport = writeGuardLine(plan, realRunner, decision.kind === "acl");
+		this.depsNotice = depsNotice;
+		if (decision.kind === "acl") {
+			this.lowPrivCleanup = decision.prepared.cleanup;
+			this.child = decision.prepared.child;
+			this.nativeStart = this.awaitNativeStart(decision.prepared.startedFile);
+		} else {
+			this.child = spawn(process.execPath, plan.args, {
+				cwd: opts.cwd,
+				env: plan.env,
+				stdio: ["pipe", "pipe", "pipe"],
+				windowsHide: true,
+			});
+		}
 		this.pid = this.child.pid;
 
 		this.exited = new Promise<number | null>((resolveExit) => {
-			this.child.on("exit", (code, signal) => {
+			const finishExit = async (code: number | null, signal: NodeJS.Signals | null) => {
 				this.exitCode = code;
 				this.exitSignal = signal;
-				this.releaseAcl();
+				await this.releaseAcl(code !== 0);
 				this.flushTail();
 				this.failPending();
 				this.emit("exit", code, signal);
 				resolveExit(code);
-			});
-		});
-
-		this.ready = new Promise<boolean>((resolveReady) => {
-			const timer = setTimeout(() => resolveReady(false), 20_000);
-			this.once("ready", () => {
-				clearTimeout(timer);
-				resolveReady(true);
-			});
-			this.once("exit", () => {
-				clearTimeout(timer);
-				resolveReady(false);
-			});
+			};
+			this.child.once("exit", finishExit);
+			// A failed Windows spawn emits error and close, without an exit event.
+			if (this.child.pid === undefined) this.child.once("close", finishExit);
 		});
 
 		this.wire();
-		// 发一针 get_state，子进程回包即视为就绪
-		void this.send({ type: "get_state" });
+		// The RPC timeout begins when Pi can receive a command. Establishing an ACL
+		// lease on a cold volume can take longer than the RPC round trip.
+		this.ready = Promise.resolve(this.nativeStart).then(reason => {
+			if (reason || this.child.exitCode !== null || this.child.signalCode !== null) return false;
+			const reply = this.send({ type: "get_state" });
+			return new Promise<boolean>(resolveReady => {
+				const timer = setTimeout(() => resolveReady(false), 20_000);
+				void reply.then(response => {
+					clearTimeout(timer);
+					resolveReady(response?.success === true);
+				});
+			});
+		});
+	}
+
+	/** The bridge creates this parent-owned marker once the target starts.
+	 * No task prompt has been sent while dispatch is waiting for this decision. */
+	private awaitNativeStart(marker: string): Promise<string | undefined> {
+		return new Promise((resolveStart) => {
+			const child = this.child;
+			const finish = (reason?: string) => {
+				clearInterval(interval);
+				clearTimeout(deadline);
+				child.off("exit", stopped);
+				child.off("error", failed);
+				resolveStart(reason);
+			};
+			const stopped = (code: number | null) => {
+				if (existsSync(marker)) finish();
+				else finish(this.stderrTail.trim() || "ACL bridge stopped before launching Pi (exit " + code + ")");
+			};
+			const failed = (err: Error) => finish(err.message);
+			const interval = setInterval(() => { if (existsSync(marker)) finish(); }, 35);
+			const deadline = setTimeout(() => {
+				if (existsSync(marker)) finish();
+				else child.kill(); // wait for exit before selecting the command guard
+			}, 90000);
+			child.once("exit", stopped);
+			child.once("error", failed);
+		});
 	}
 
 	private wire(): void {
@@ -128,6 +236,19 @@ class ChildHandle extends EventEmitter {
 		stderr?.on("data", (chunk: string) => {
 			this.stderrTail = (this.stderrTail + chunk).slice(-4000);
 			this.emit("stderr", chunk);
+		});
+
+		// 子进程/bridge 先退出时，父进程随后写 stdin 会得到异步 EPIPE。
+		// 这里必须挂 error 监听：try/catch 只能兜同步抛错，拦不住 stream 的 'error' 事件，
+		// 否则一个已经死掉的子进程会把整个 Pi 主进程打崩。
+		this.child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") {
+				this.stdinBroken = true;
+				this.failPending();
+				return;
+			}
+			this.stderrTail = `${this.stderrTail}${error.message}`.slice(-4000);
+			this.emit("stderr", `${error.message}\n`);
 		});
 
 		stdout?.setEncoding("utf8");
@@ -162,15 +283,19 @@ class ChildHandle extends EventEmitter {
 		if (tail) this.handleLine(tail);
 	}
 
-	/** 归还依赖树 ACL 租约：最后一个 worker 退出后撤掉 deny，把写权限还给 pi 自己和升级流程。 */
-	private releaseAcl(): void {
-		const depsDir = this.depsDir;
-		this.depsDir = undefined;
-		if (!depsDir) return;
-		try {
-			releaseAclLease({ depsDir, user: process.env.USERNAME ?? "Everyone", run: realRunner });
-		} catch {
-			/* 撤不掉就留给下次启动时的 releaseStaleLeases */
+	/** 进程退出后回收本次任务的 ACL 租约与临时启动目录。 */
+	private async releaseAcl(abnormal = false): Promise<void> {
+		const lowPriv = this.lowPrivCleanup;
+		this.lowPrivCleanup = undefined;
+		if (lowPriv) {
+			try {
+				await lowPriv(abnormal);
+			} catch (err) {
+				const warning = "ACL lease cleanup: " + (err instanceof Error ? err.message : String(err));
+				this.stderrTail = (this.stderrTail + "\n" + warning).slice(-4000);
+				this.emit("stderr", warning + "\n");
+				if (process.env.PI_SUBAGENT_BRIDGE_TRACE === "1") console.error(warning);
+			}
 		}
 	}
 
@@ -247,7 +372,9 @@ class ChildHandle extends EventEmitter {
 
 	/** 发一条命令；返回响应（进程已死则 undefined） */
 	send(command: Record<string, unknown> & { type: string }): Promise<RpcResponse | undefined> {
-		if (this.exitCode !== null) return Promise.resolve(undefined);
+		if (this.exitCode !== null || this.stdinBroken) return Promise.resolve(undefined);
+		const stdin = this.child.stdin;
+		if (!stdin || stdin.destroyed) return Promise.resolve(undefined);
 		this.seq += 1;
 		const id = `s${this.seq}`;
 		const payload = JSON.stringify({ id, ...command });
@@ -261,7 +388,7 @@ class ChildHandle extends EventEmitter {
 			};
 			this.pending.set(id, settle);
 			try {
-				this.child.stdin?.write(`${payload}\n`);
+				stdin.write(`${payload}\n`);
 			} catch {
 				this.pending.delete(id);
 				settle(undefined);
@@ -285,7 +412,7 @@ class ChildHandle extends EventEmitter {
 
 	/** 关 stdin → 等退出 → 超时杀树 */
 	async close(graceMs = 5_000): Promise<number | null> {
-		if (this.exitCode !== null) return this.exitCode;
+		if (this.exitCode !== null || this.exitSignal !== null) return this.exited;
 		try {
 			this.child.stdin?.end();
 		} catch {
@@ -592,52 +719,72 @@ const realRunner: Runner = (file, args) => {
 	}
 };
 
-/**
- * 将守卫报告写进任务诊断，并在能加 ACL 的卷上真正施加只读守卫。
- *
- * 早期版本把这一行固定写成 `fs=unknown acl=skipped:managed`（“归安装管理员管”），
- * 但子代理侧从未有人调用过 guardReport——于是不论卷类型如何，ACL 那层永远不生效，
- * paths.log 却看起来像“已由别处代管”。现在改成真探测（fsutil）+ 真施加（icacls /deny）：
- * exFAT/FAT 卷被 detectVolumeFs 判成 other 后安静跳过，只有 NTFS/ReFS 才落 deny。
- *
- * 重复调用安全：applyAclDeny 先 /remove:d 再 /deny，不会叠加。
- */
-/**
- * 只读型内置 agent：shell 白名单里没有写动词，改不了依赖树，因此不占 ACL 租约——
- * 否则它们活着的时候 pi 自己装东西会被 deny 拦住。用户自定义 agent 默认按写型处理（
- * child.ts 对未知名字回退 worker schema），所以自定义子代理照样受保护。
- */
-const READONLY_AGENTS = new Set(["explorer", "reviewer"]);
-
-// 模块加载时清一次陈旧租约：上次 pi 崩在 worker 中间会留下 deny，不清的话
-// 用户下次 `pi install` / 升级会莫名被拒。持有者仍活着则跳过。
+// 回收早期版本可能遗留在父账户依赖目录上的 deny 租约。
 releaseStaleLeases(realRunner);
 
-export function writeGuardLine(plan: WorkerSpawnPlan, run: Runner = realRunner): void {
+/** 守卫报告（探测卷/租约，不改磁盘）；paths.log 只是它的持久化副本。 */
+export function computeGuardReport(plan: WorkerSpawnPlan, run: Runner = realRunner, taskToken = false): GuardReport | undefined {
+	const { taskDir, depsDir } = plan;
+	if (!taskDir || !depsDir) return undefined;
+	const report = guardReport({
+		dir: depsDir,
+		run,
+		permission: plan.permission,
+		depsDir,
+		holdAcl: false,
+		env: plan.env,
+	});
+	if (taskToken) report.acl = "task-token";
+	else if (report.acl === "skipped:readonly-agent") report.acl = "skipped:command";
+	return report;
+}
+
+/** 记录本次派发使用的守卫到 paths.log 首行；返回同一份内存报告（写失败返回 undefined）。 */
+export function writeGuardLine(plan: WorkerSpawnPlan, run: Runner = realRunner, taskToken = false): GuardReport | undefined {
 	try {
-		const { taskDir, depsDir } = plan;
-		if (!taskDir || !depsDir) return;
-		const report = guardReport({
-			dir: depsDir,
-			run,
-			permission: plan.permission,
-			depsDir,
-			// 只读型 agent 不占租约：explorer/reviewer 的 shell 白名单里没有写动词，
-			// 它们活着的时候 pi 自己仍要能装东西。其余（worker 与用户自定义 agent）一律持有。
-			holdAcl: !READONLY_AGENTS.has(String(plan.env[SUBAGENT_ENV_KEY] ?? "").trim().toLowerCase()),
-		});
+		const { taskDir } = plan;
+		const report = computeGuardReport(plan, run, taskToken);
+		if (!taskDir || !report) return undefined;
 		const line = formatGuardLine(report);
 		const file = join(taskDir, "paths.log");
 		const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
 		mkdirSync(taskDir, { recursive: true });
 		writeFileSync(file, line + "\n" + existing, "utf8");
+		return report;
 	} catch {
 		/* 诊断日志失败不阻断派发。 */
+		return undefined;
 	}
 }
 
-export function spawnChild(opts: SpawnChildOptions): ChildHandle {
-	return new ChildHandle(opts);
+export function spawnChild(opts: SpawnChildOptions & { verifyAcl: true }): Promise<ChildHandle>;
+export function spawnChild(opts: SpawnChildOptions): ChildHandle;
+export function spawnChild(opts: SpawnChildOptions & { verifyAcl?: boolean }): ChildHandle | Promise<ChildHandle> {
+	const plan = planFor(opts);
+	const depsNotice = depsNoticeOf(plan);
+	const first = new ChildHandle(opts, undefined, plan, depsNotice);
+	if (!opts.verifyAcl) return first;
+	if (!first.nativeStart) return Promise.resolve(first);
+	return first.nativeStart.then(async reason => {
+		if (!reason) {
+			if (await first.ready || (first.exitCode === null && first.exitSignal === null)) return first;
+			// No task prompt has been sent. Windows may accept CreateProcess and then
+			// reject a required runtime file during DLL or Node initialization.
+			const status = (first.exitCode ?? 0) >>> 0;
+			const detail = first.stderrTail.trim().slice(-1200);
+			if (!permissionLikeExit(status, detail)) {
+				throw new Error("Pi exited before get_state (exit " + first.exitCode + ")" + (detail ? ": " + detail : ""));
+			}
+			reason = "Pi exited before get_state (exit " + first.exitCode + ")" + (detail ? ": " + detail : "");
+		}
+		await first.exited;
+		return new ChildHandle(opts, reason, plan, depsNotice);
+	});
+}
+
+/** ACL 启动失败是否属于权限/运行时拒绝：只有这些才回退，其他错误直接 fail。 */
+function permissionLikeExit(status: number, detail: string): boolean {
+	return [0xc0000022, 0xc0000135, 0xc0000142].includes(status) || /EPERM|EACCES|ERR_ACCESS_DENIED|access is denied|拒绝访问/i.test(detail);
 }
 
 export type { ChildHandle };

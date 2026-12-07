@@ -63,6 +63,22 @@ export interface TaskSpec {
 	repoKey?: string;
 }
 
+export type TaskIsolation = "os-readonly" | "os-write" | "text-only" | "command-guard" | "write";
+
+/** 隔离档的显示标签与回退标记：只作显示/审计，不是安全判据。 */
+export const ISOLATION_META: Record<TaskIsolation, { short: string; long: string; fallback: boolean }> = {
+	"os-readonly": { short: "os", long: "os-ro", fallback: false },
+	"os-write": { short: "wr", long: "os-rw", fallback: false },
+	"text-only": { short: "txt", long: "text-only", fallback: true },
+	"command-guard": { short: "cmd", long: "command-guard", fallback: true },
+	write: { short: "rw", long: "write", fallback: false },
+};
+
+/** 回退档判断：未 spawn/恢复前 isolation 可能缺失，按非回退处理。 */
+export function isolationIsFallback(iso: TaskIsolation | undefined): boolean {
+	return iso !== undefined && ISOLATION_META[iso].fallback;
+}
+
 export interface TaskMeta {
 	taskId: string;
 	runId: string;
@@ -98,6 +114,9 @@ export interface TaskMeta {
 	sessionFile?: string;
 	/** 实际使用的模型（provider/id） */
 	model?: string;
+	/** 本 attempt 实际使用的隔离档：低权 ACL、纯文本闸、或可写。只作显示/审计，不是安全判据。 */
+	isolation?: TaskIsolation;
+	isolationReason?: string;
 	/** 实际生效的 thinking 等级：任务 → agent 定义 → 父会话 三级解析后的结果 */
 	thinking?: string;
 	/** 已软催收尾的时间戳（父代理靠它看“已经喊过收尾了”） */
@@ -138,6 +157,8 @@ export interface TaskRuntime {
 	meta: TaskMeta;
 	/** <root>/<parentSid>/tasks/<taskId> */
 	dir: string;
+	/** 派发时解析好的 agent 定义快照（仅内存，不落盘）；recover/resume 新建的 runtime 没有它，退回当前名册 */
+	agentSpec?: AgentSpec;
 	startedAt: number;
 	endedAt?: number;
 

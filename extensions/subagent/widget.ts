@@ -8,6 +8,7 @@
  *   … left …  ◆ subagents · 4 tasks · 3 running · 1 done  F2 open
  */
 import { plainWidth, truncateAnsiSafe } from "../lib/ansi-width.ts";
+import type { TaskIsolation } from "./types.ts";
 
 /** 状态行只使用 Pi 主题支持的这组颜色。 */
 export interface Paint {
@@ -34,6 +35,8 @@ export interface WidgetRow {
 	elapsedMs: number;
 	/** 等答复中的问题（已截断） */
 	asking?: string;
+	/** 本任务实际使用的隔离档；queued/恢复前可能没有 */
+	isolation?: TaskIsolation;
 }
 
 /** `12s` / `1m02s` / `1h05m`：只在秒级变化，不做十分之一秒（那会每 100ms 重画一次） */
@@ -65,6 +68,9 @@ export function widgetHeader(rows: WidgetRow[], paint: Paint): string {
 	const running = rows.filter((r) => r.state === "running" || r.state === "asking" || r.state === "nudging").length;
 	const done = rows.filter((r) => r.state === "done").length;
 	const failed = rows.filter((r) => r.state === "fail" || r.state === "timeout" || r.state === "aborted").length;
+	const osReadonly = rows.filter((r) => r.isolation === "os-readonly").length;
+	const osWrite = rows.filter((r) => r.isolation === "os-write").length;
+	const textOnly = rows.filter((r) => r.isolation === "text-only").length;
 	const sep = paint.fg("muted", " · ");
 	const parts = [
 		`${ORANGE}${MARKER}${RESET} ${paint.fg("accent", paint.bold("subagents"))}`,
@@ -73,6 +79,10 @@ export function widgetHeader(rows: WidgetRow[], paint: Paint): string {
 	if (running > 0) parts.push(paint.fg("warning", `${running} running`));
 	if (done > 0) parts.push(paint.fg("success", `${done} done`));
 	if (failed > 0) parts.push(paint.fg("error", `${failed} failed`));
+	// 只报非可写档：全 write 时不额外占位；两种只读混跑时都报，避免把 ACL 档误看成纯文本闸。
+	if (osReadonly > 0) parts.push(paint.fg("success", `${osReadonly} os-ro`));
+	if (osWrite > 0) parts.push(paint.fg("success", `${osWrite} os-rw`));
+	if (textOnly > 0) parts.push(paint.fg("muted", `${textOnly} text-only`));
 	return parts.join(sep);
 }
 

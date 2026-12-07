@@ -128,7 +128,10 @@ export default function subagentChildExtension(pi: {
 	// 工具级与扩展级的规则都不进提示词。按本会话真实工具集算一遍写进 sections，详见 child-rules.ts。
 	installChildRules(pi);
 
-	const reportJson = join(taskDir, "report.json");
+	const reportDir = join(taskDir, "scratch");
+	const qaDir = process.env.SUBAGENT_PRIVATE_STATE === "1" ? join(taskDir, "qa") : taskDir;
+	const reportPayload = join(reportDir, "report-payload.json");
+	const reportDraft = join(reportDir, "report.md");
 	let reported = false;
 	let stopGuard = false;
 	let questionSeq = 0;
@@ -184,8 +187,11 @@ export default function subagentChildExtension(pi: {
 
 			const report = value;
 			const payload = { ...report, agent, at: new Date().toISOString() };
-			writeJson(reportJson, payload);
-			writeFileSync(join(taskDir, "report.md"), renderReportMarkdown(agent, report), "utf8");
+			// 载荷和草稿都写 scratch（低权 M 目录）；父侧结算时再 rename 到 taskDir，
+			// 避免 taskDir 继承 deny 导致子进程 EPERM。
+			mkdirSync(reportDir, { recursive: true });
+			writeFileSync(reportPayload, JSON.stringify(payload, null, 2), "utf8");
+			writeFileSync(reportDraft, renderReportMarkdown(agent, report), "utf8");
 			reported = true;
 			installStopGuard();
 			return ok(REPORT_ACCEPTED);
@@ -212,10 +218,10 @@ export default function subagentChildExtension(pi: {
 			if (question.length === 0) return bad(ASK_EMPTY_QUESTION);
 
 			questionSeq += 1;
-			const n = nextQuestionNumber(taskDir, questionSeq);
+			const n = nextQuestionNumber(qaDir, nextQuestionNumber(taskDir, questionSeq));
 			questionSeq = n;
 			const at = new Date().toISOString();
-			const questionFile = join(taskDir, `question-${n}.json`);
+			const questionFile = join(qaDir, `question-${n}.json`);
 			const answerFile = join(taskDir, `answer-${n}.json`);
 			writeJson(questionFile, { n, question, at });
 
@@ -231,11 +237,11 @@ export default function subagentChildExtension(pi: {
 				} catch {
 					continue; // 半截文件，下一轮再读
 				}
-				appendQa(taskDir, { n, question, answer, status: "answered", waitedMs: Date.now() - startedAt, at: new Date().toISOString() });
+				appendQa(qaDir, { n, question, answer, status: "answered", waitedMs: Date.now() - startedAt, at: new Date().toISOString() });
 				return ok(askAnsweredText(answer));
 			}
 
-			appendQa(taskDir, { n, question, answer: null, status: "timeout", waitedMs: Date.now() - startedAt, at: new Date().toISOString() });
+			appendQa(qaDir, { n, question, answer: null, status: "timeout", waitedMs: Date.now() - startedAt, at: new Date().toISOString() });
 			return ok(askTimeoutText(agent));
 		},
 	});

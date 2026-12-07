@@ -1303,6 +1303,21 @@ export async function branchUniqueCommits(branch: string, cwd: string): Promise<
 	return Number.isFinite(n) ? n : undefined;
 }
 
+/**
+ * 注入用：分支上不在 HEAD 的最近提交（`git log --oneline`，最多 limit 条）——
+ * orphan 分支的任务目录已消失，把 log 直接拼进提示词，省模型一次往返。
+ * 永不抛；git 失败 / 分支已没了返回 []。
+ */
+export async function branchLogVsHead(branch: string, cwd: string, limit = 5): Promise<string[]> {
+	const name = branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
+	const res = await tryGit(["log", "--oneline", `-${limit}`, `HEAD..${name}`, "--"], cwd);
+	if (!res.ok) return [];
+	return res.stdout
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+}
+
 /** 提示词面条目：patch 里哪些文件是提示词可见的（path 为 b 侧）；copy = 是否动了模型可见文案；growth = 提示词净字符增量（机械量化，见下） */
 export interface PromptSurface {
 	path: string;
@@ -1450,6 +1465,78 @@ export async function detectWipedInBranch(repoCwd: string, base: string, branch:
 	return confirmedWiped(repoCwd, base, branchRef, candidates);
 }
 
+/** `git ls-files --others --ignored --exclude-standard`：add -A 不会进 patch 的 worker 产出。 */
+export async function ignoredFiles(worktree: string): Promise<string[]> {
+	const res = await tryGit(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], worktree, {
+		timeoutMs: 60_000,
+	});
+	if (!res.ok) return [];
+	return res.stdout.split("\0").filter((p) => p.length > 0);
+}
+
+export interface WorktreePointerCheck {
+	ok: boolean;
+	reason?: string;
+	gitDir?: string;
+}
+
+function samePath(a: string, b: string): boolean {
+	return resolve(a).toLowerCase().replace(/\\+$/, "") === resolve(b).toLowerCase().replace(/\\+$/, "");
+}
+
+function isUnderPath(root: string, child: string): boolean {
+	const r = resolve(root).toLowerCase().replace(/\\+$/, "");
+	const c = resolve(child).toLowerCase().replace(/\\+$/, "");
+	return c === r || c.startsWith(`${r}\\`);
+}
+
+/**
+ * 父侧 commit 前的 `.git` 指针校验：低权 worker 可以写 worktree 里的 `.git` 文件，
+ * 不能让它把父侧的 `git add/commit` 引到别的 gitdir。要求：
+ *   1. `<worktree>/.git` 是普通文件（worktree 指针），不是目录/符号链接；
+ *   2. `gitdir:` 指向 `<repo>/.git/worktrees/` 下的目录；
+ *   3. 该 gitdir 的 `gitdir` 回指 `<worktree>/.git`；
+ *   4. 可选：HEAD 仍在预期分支上。
+ * 返回原因而不抛，调用方决定跳过导出/提交并记 warning。
+ */
+export async function validateWorktreeGitPointer(
+	worktree: string,
+	repo: string,
+	expectedBranch?: string,
+): Promise<WorktreePointerCheck> {
+	const dotGit = join(worktree, ".git");
+	let stat;
+	try {
+		stat = statSync(dotGit);
+	} catch {
+		return { ok: false, reason: ".git is missing" };
+	}
+	if (!stat.isFile()) return { ok: false, reason: ".git is not a regular file" };
+	if (stat.size > 4096) return { ok: false, reason: ".git pointer is too large" };
+	const text = readFileSync(dotGit, "utf8");
+	const m = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+	if (!m) return { ok: false, reason: ".git has no gitdir: line" };
+	const gitDir = resolve(worktree, m[1]);
+	const worktreesRoot = join(resolve(repo), ".git", "worktrees");
+	if (!isUnderPath(worktreesRoot, gitDir)) return { ok: false, reason: `gitdir escapes ${worktreesRoot}: ${gitDir}` };
+	let back: string;
+	try {
+		back = readFileSync(join(gitDir, "gitdir"), "utf8").trim();
+	} catch {
+		return { ok: false, reason: `gitdir has no back-pointer: ${gitDir}` };
+	}
+	if (!samePath(back, dotGit)) return { ok: false, reason: `gitdir back-pointer mismatch: ${back}` };
+	if (expectedBranch) {
+		const head = await tryGit(["rev-parse", "--abbrev-ref", "HEAD"], worktree);
+		if (!head.ok) return { ok: false, reason: "cannot read worktree HEAD" };
+		const expected = expectedBranch.replace(/^refs\/heads\//, "");
+		if (head.stdout.trim() !== expected) {
+			return { ok: false, reason: `worktree HEAD is ${head.stdout.trim()}, expected ${expected}` };
+		}
+	}
+	return { ok: true, gitDir };
+}
+
 /**
  * worker 收尾提交：把 worktree 里的改动提交到分支（固定 pi-subagent 身份，跳过 pre-commit/commit-msg 钩子）。
  * `add -A` 之后先过「写空」闸门（`restoreWipedInIndex`），被还原的路径经 `sink.wiped` 交回调用方。
@@ -1459,7 +1546,13 @@ export async function commitWorktree(
 	worktree: string,
 	message: string,
 	sink?: { wiped: string[] },
+	guard?: { repo: string; branch?: string },
 ): Promise<string | undefined> {
+	// 父侧唯一 commit 入口：先确认 worker 没把 .git 指到别的 gitdir/分支。
+	if (guard) {
+		const pointer = await validateWorktreeGitPointer(worktree, guard.repo, guard.branch);
+		if (!pointer.ok) return undefined;
+	}
 	// add -A（worktree 根执行，遵循 .gitignore）：把 worker 的全部产出（含未跟踪文件）先落进 index
 	const staged = await tryGit(["add", "-A"], worktree, { timeoutMs: 300_000 });
 	if (!staged.ok) return undefined;

@@ -6,6 +6,7 @@
  * （它能在进程内跑任意 JS），但它的一切外伸手段（`tools.powershell` / `tools.write` …）都经
  * `ctx.executeTool` → `_executeNestedToolCall` → `tool_call` 钩子，与直接调用同等约束；
  * 不做路径白名单之外的内核隔离，不防蓄意绕过。
+ * 边界、已知逃逸面与验证入口见 docs/subagent-sandbox-boundary.md；这里只列实现，不重复威胁模型。
  *
  * 允许根：
  *   - `SUBAGENT_WORKTREE`（worker 的 worktree）
@@ -228,7 +229,8 @@ function realOrAncestor(target: string): string {
 }
 
 export function allowedRoots(env: NodeJS.ProcessEnv = process.env): Roots {
-	const raw = [env.SUBAGENT_WORKTREE, env.SUBAGENT_TASK_DIR].filter((v): v is string => v !== undefined && v.length > 0);
+	const stateRoot = env.SUBAGENT_SHELL === "write" ? undefined : env.SUBAGENT_TASK_DIR;
+	const raw = [env.SUBAGENT_WORKTREE, stateRoot].filter((v): v is string => v !== undefined && v.length > 0);
 	const list = raw.map((root) => pathKey(realOrAncestor(root)));
 	return { list, display: raw };
 }
@@ -614,12 +616,13 @@ const READONLY_FIRST_TOKENS = new Set([
 	"git",
 	"rg",
 	"ls", "dir", "get-childitem", "get-content", "select-string", "findstr", "get-command",
-	"get-location", "test-path", "resolve-path",
+	"get-location", "get-item", "test-path", "resolve-path",
 	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
 	"cd", "set-location", "sl", "push-location", "pop-location",
 	// 只读管道尾段 cmdlet（task-14 缺口：`Get-ChildItem … | Select-Object -First 30` 实测被拒）。
-	// 逐段白名单下它们必须进表：参数全是字符串/数值/开关（-First、-Property、-Width…），
-	// 不求值脚本块、不执行任意代码，安全
+	// 注意：`-Property @{e={…}}`、`-GroupBy {…}` 这类参数是 PowerShell 会真实求值的脚本块，
+	// 参数面本身不保证只读；安全由 hasUnquotedEvalChar（普通命令参数位的括号/花括号一律拒）
+	// 与 readonlyGroupAllowed（段首子表达式只放行属性/索引）兜住，这里只收普通参数是字符串/数值/开关的用法。
 	"select-object", "sort-object", "format-table", "format-list", "measure-object", "out-string", "out-null", "get-member", "convertto-json", "convertfrom-json",
 	// 边界：Where-Object / ForEach-Object 绝不能加进这张表——它们的 { … } 脚本块会被 PowerShell
 	// 真实求值，块内可调用 Remove-Item / Set-Content 等写命令，加白等于给只读闸开洞（逐段判定
@@ -627,6 +630,14 @@ const READONLY_FIRST_TOKENS = new Set([
 	// 全称一样会执行脚本块，一律不进表——小写别名曾漏网，实测 `Get-ChildItem | where { Remove-Item … }`
 	// 被放行，已删
 	"node", "npm", "tsc",
+]);
+
+/** 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
+ * 可能把 scriptblock 传进去，只读模式一律拒；裸词/引号字符串放行。实测 `Sort-Object -Property $sb`、
+ * `Select-Object -Property $sb`、`Measure-Object -Property $sb`、`Format-Table/List -GroupBy $sb`
+ * 都会执行 `$sb` 里的脚本块，而 hasUnquotedEvalChar 只看括号/花括号，挡不住变量。 */
+const READONLY_SCRIPTBLOCK_CMDLETS = new Set([
+	"select-object", "sort-object", "measure-object", "format-table", "format-list",
 ]);
 
 /** git 全局选项：子命令校验前先剥离。`-C <path>` 吃掉后一路径参数（`git -C E:\repo log` 这类仓外查询的写法，
@@ -679,24 +690,88 @@ const READONLY_REDIRECT = />{1,2}|<|\$\(|`/;
 /** PLAN §8：--output/--pre/--replace/--pre-glob 能藏写意图在只读命令里（rg 家族） */
 const READONLY_WRITE_FLAG = /^--(pre|pre-glob|replace|output)(=|$)/i;
 
-/** 单段判定：首 token 在表内 + git 子命令校验 + node/npm/tsc 的只读参数表 */
+/** 组后尾巴的语法：二元运算符 + 表达式序列；表达式可由一元 `-not`/`!`/`-bnot`/`-`/`+` 前缀 + 原子组成。
+ * 原子只接受引号字符串、变量（可带属性/索引）、数字、已校验的括号组；裸词、方法调用、cast 一律无 token。
+ * `-replace`/`-split` 只接受字面量操作数（pwsh 7 会把变量里的 scriptblock 当回调执行）；
+ * `-is`/`-isnot`/`-as` 右侧只接受类型字面量，`::` 与 cast 仍拒。
+ * 第二个/第 N 个括号组先被 replaceReadonlyGroupOperands 换成 READONLY_GROUP_TOKEN，再由本语法判外层。
+ * 例：`-gt 0`、`-eq 'x'`、`-and -not $true`、`-eq -1`、`-is [int]`、`-replace 'a','b'`。 */
+const READONLY_GROUP_TOKEN = "__GROUP__";
+/** 按最长匹配切；-isnot 必须在 -is 前，-notcontains/-notmatch/-notlike/-notin 必须在 -not 前。 */
+const READONLY_TAIL_OPERATORS = [
+	"-notcontains", "-notmatch", "-notlike", "-notin", "-replace", "-split",
+	"-isnot", "-contains", "-bnot", "-join", "-band", "-bxor", "-shl", "-shr",
+	"-match", "-like", "-and", "-xor", "-bor", "-not", "-f",
+	"-eq", "-ne", "-gt", "-ge", "-lt", "-le", "-in", "-is", "-as",
+	"..", "-", "+", "*", "/", "%", "!",
+];
+/** 只出现在操作数前的一元运算符；`-`/`+` 既可作一元也可作二元（上下文决定）。 */
+const READONLY_TAIL_UNARY = new Set(["-not", "!", "-bnot", "-", "+"]);
+/** 二元运算符；-replace/-split 与 -is/-isnot/-as 的操作数另判。 */
+const READONLY_TAIL_BINARY = new Set([
+	"-eq", "-ne", "-gt", "-ge", "-lt", "-le", "-like", "-notlike", "-match", "-notmatch",
+	"-contains", "-notcontains", "-in", "-notin", "-join", "-and", "-or", "-xor",
+	"-band", "-bor", "-bxor", "-shl", "-shr", "-f", "-is", "-isnot", "-as",
+	"-replace", "-split", "+", "-", "*", "/", "%", "..",
+]);
+type ReadonlyTailToken =
+	| { kind: "atom"; atom: "string" | "variable" | "number" | "group"; value: string }
+	| { kind: "type"; value: string }
+	| { kind: "operator"; value: string }
+	| { kind: "comma"; value: "," };
+
+/** 单段判定：前置 & 只接字面量命令名；段首 `(...)` / `@(...)` 只放行白名单命令 +
+ * 属性/索引/比较算术尾巴；普通命令的首 token 在表内 + git 子命令校验 + node/npm/tsc 的只读参数表 */
 function readonlySegmentAllowed(segment: string): boolean {
-	const tokens = segment.trim().split(/\s+/).filter(Boolean);
-	if (tokens.length === 0) return true;
-	// PowerShell 调用运算符：`& rg …`
-	const i = tokens[0] === "&" ? 1 : 0;
-	// 剥首 token 的前导括号/引号：`(Get-Content x).Count` 这类子表达式包裹的只读调用放行——写命令照样拒
-	// （`(Remove-Item x)` 剥完是 remove-item，不在白名单；`$(` 与反引号在上方 READONLY_REDIRECT 已整条拦下）
-	const exe = (tokens[i] ?? "").replace(/^(?:['"]|\()*/g, "").replace(/['"]+$/, "").toLowerCase();
+	const trimmed = segment.trim();
+	if (!trimmed) return true;
+	// PowerShell 调用运算符：`& rg …` 可以；`& (Get-Content x)` / `& $cmd` 是执行求值结果，拒
+	let body = trimmed;
+	if (trimmed.startsWith("&")) {
+		body = trimmed.slice(1).trimStart();
+		if (!body) return false;
+		const first = body[0];
+		if (first === "(" || first === "$" || first === "@" || first === "{" || first === "[") return false;
+	}
+	// 段首子表达式：`(Get-Content x).Count` 放行；方法调用与参数位括号由
+	// readonlyGroupAllowed / hasUnquotedEvalChar 分别拒
+	if (body.startsWith("(")) {
+		if (body !== trimmed) return false; // 带 & 的组表达式：& (expr) 是执行表达式结果
+		return readonlyGroupAllowed(body);
+	}
+	if (body.startsWith("@(")) {
+		if (body !== trimmed) return false; // & @(...) 同样是执行求值结果
+		return readonlyGroupAllowed(body.slice(1)); // 去掉 @，按普通组判
+	}
+	// 普通命令：参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）
+	if (hasUnquotedEvalChar(body)) return false;
+	const tokens = body.split(/\s+/).filter(Boolean);
+	const i = 0; // 前置 & 已剥离，索引从 0 开始；下面的 git/node 分支沿用
+	// 剥首 token 的引导引号：`'Get-Content' x` 按去掉引号后的名字判
+	const exe = (tokens[0] ?? "").replace(/^['"]+/g, "").replace(/['"]+$/, "").toLowerCase();
 	if (!READONLY_FIRST_TOKENS.has(exe)) return false;
+	// 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
+	// 可能把 scriptblock 传进去，只读模式一律拒。普通命令参数位的 hasUnquotedEvalChar 只看括号/花括号，
+	// 挡不住 `Select-Object -Property $sb`；实测 Sort/Select/Measure -Property $sb、Format-* -GroupBy $sb 会执行脚本块。
+	if (READONLY_SCRIPTBLOCK_CMDLETS.has(exe)) {
+		for (const token of tokens.slice(i + 1)) {
+			if (/^["']/.test(token)) continue;
+			if (/[$@]|scriptblock/i.test(token)) return false;
+		}
+	}
 	for (const token of tokens.slice(i + 1)) {
 		if (READONLY_WRITE_FLAG.test(token)) return false;
 	}
 	if (exe === "git") {
 		// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
 		// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
-		// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）
-		if (tokens.slice(i + 1).some((t) => { const x = t.replace(/^['"']+|['"']+$/g, ""); return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output"; })) return false;
+		// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）。
+		// `-O<pager>` / `--open-files-in-pager=<pager>` 会让 git 启动任意原生程序（长选项还接受唯一前缀缩写），
+		// 实测 `git grep -O"cmd /c calc" foo` 能过闸，按前缀一并拒。
+		if (tokens.slice(i + 1).some((t) => {
+			const x = t.replace(/^['"']+|['"']+$/g, "");
+			return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output" || x.startsWith("-O") || x.startsWith("--open");
+		})) return false;
 		// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
 		// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
 		const args = tokens.slice(i + 1);
@@ -732,11 +807,16 @@ function readonlySegmentAllowed(segment: string): boolean {
 	return true;
 }
 
-/** 引号感知切段：`|` / `;` / `&&` 在引号外照旧切段；引号内的这些字符不切（PowerShell 不会在引号内
- * 执行它们，`Select-String -Pattern "a|b"` 是带分支的检索正则，不是管道）。
+/** 引号感知切段：`|` / `;` / `&&` / 单个 `&` / 换行 在引号外且括号深度 0 时切段；
+ * 括号内的这些字符不切，交给 readonlyGroupAllowed 递归判。引号内的这些字符不切
+ * （PowerShell 不会在引号内执行它们，`Select-String -Pattern "a|b"` 是带分支的检索正则，不是管道）。
+ * 换行必须切：`Get-Content a\nRemove-Item x` 是两条语句，旧实现只看第一行，实测能删文件。
  * - 双引号：下一个 `"` 闭合；双引号里的反引号转义不用处理——反引号整条命令在 READONLY_REDIRECT
  *   （/>{1,2}|<|\$\(|`/）已被先行拒掉，走不到这里。
  * - 单引号：`''` 是转义单引号（PowerShell 语义），不闭合；`"` 在单引号串里是普通字符。
+ * - 括号深度：`(` 加、`)` 减；深度为负或结束时不为 0 返回 null（保守拒）。
+ * - 前置 `&`（段首调用运算符）保留，`& (Get-Content x)` 要能在段内识别并拒；
+ *   中缀 `&` 是语句分隔（5.1）/ 后台运算符（pwsh 7），切段。
  * - 未闭合引号：返回 null，调用方整条拒（保守路径：未闭合之后不再切分任何运算符，不放过
  *   后面可能被漏掉的真实管道命令）。
  * 纯函数，不读 env、不读文件。
@@ -745,6 +825,7 @@ export function splitReadonlySegments(command: string): string[] | null {
 	const segments: string[] = [];
 	let current = "";
 	let quote: '"' | "'" | undefined;
+	let depth = 0;
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
 		if (quote === '"') {
@@ -765,24 +846,430 @@ export function splitReadonlySegments(command: string): string[] | null {
 		} else if (ch === '"' || ch === "'") {
 			quote = ch;
 			current += ch;
-		} else if (ch === ';' || ch === '|') {
+		} else if (ch === "(") {
+			depth++;
+			current += ch;
+		} else if (ch === ")") {
+			depth--;
+			if (depth < 0) return null; // 多余的右括号：保守拒
+			current += ch;
+		} else if (depth === 0 && (ch === ';' || ch === '|' || ch === '\n' || ch === '\r')) {
 			segments.push(current);
 			current = "";
-		} else if (ch === "&" && command[i + 1] === "&") {
-			segments.push(current);
-			current = "";
-			i++;
+		} else if (depth === 0 && ch === "&") {
+			// 段首 `&` 是调用运算符，保留给 readonlySegmentAllowed 判「后面必须是字面量命令名」；
+			// 中缀 `&` 是语句分隔（5.1）/ 后台运算符（pwsh 7），切段。
+			if (current.trim() === "") {
+				current += ch;
+			} else {
+				segments.push(current);
+				current = "";
+				if (command[i + 1] === "&") i++;
+			}
 		} else {
 			current += ch;
 		}
 	}
-	if (quote !== undefined) return null; // 未闭合引号：保守拒
+	if (quote !== undefined || depth !== 0) return null; // 未闭合引号 / 括号不配对：保守拒
 	segments.push(current);
 	return segments;
 }
 
-/** 只读模式命令判定：含重定向/命令替换/反引号即拒；引号外按 | && ; 切段逐段判白名单（引号内的
- * 这些字符不切，splitReadonlySegments）；引号未闭合整条拒（保守）。纯函数，不读 env、不读文件 */
+/** 普通命令的参数位：引号外的 `(` / `)` / `{` / `}` 一律拒。段首子表达式不走这里。 */
+function hasUnquotedEvalChar(command: string): boolean {
+	let quote: '"' | "'" | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote === '"') {
+			if (ch === '"') quote = undefined;
+		} else if (quote === "'") {
+			if (ch === "'") {
+				if (command[i + 1] === "'") i++;
+				else quote = undefined;
+			}
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** 找与开头 `(` 配对的 `)`，引号感知、嵌套计数；找不到返回 -1 */
+function findGroupClose(expression: string): number {
+	let quote: '"' | "'" | undefined;
+	let depth = 0;
+	for (let i = 0; i < expression.length; i++) {
+		const ch = expression[i];
+		if (quote === '"') {
+			if (ch === '"') quote = undefined;
+		} else if (quote === "'") {
+			if (ch === "'") {
+				if (expression[i + 1] === "'") i++;
+				else quote = undefined;
+			}
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === "(") {
+			depth++;
+		} else if (ch === ")") {
+			depth--;
+			if (depth === 0) return i;
+			if (depth < 0) return -1;
+		}
+	}
+	return -1;
+}
+
+/** 纯方法白名单：只按方法名和参数个数判，不推断接收者类型；`Replace` 故意不在表里
+ * （`FileInfo.Replace` 会改文件），`Delete`/`Remove`/`Add`/`Clear`/`Invoke`/`Call` 等有副作用的方法也不收。 */
+const READONLY_PURE_METHODS: Record<string, readonly [number, number]> = {
+	tostring: [0, 1],
+	trim: [0, 0],
+	trimstart: [0, 0],
+	trimend: [0, 0],
+	toupper: [0, 0],
+	toupperinvariant: [0, 0],
+	tolower: [0, 0],
+	tolowerinvariant: [0, 0],
+	contains: [1, 1],
+	startswith: [1, 2],
+	endswith: [1, 2],
+	indexof: [1, 2],
+	lastindexof: [1, 2],
+	substring: [1, 2],
+	padleft: [1, 2],
+	padright: [1, 2],
+	gettype: [0, 0],
+};
+
+/** 方法实参只收引号字符串、数字、带属性/索引的变量；不接括号组、scriptblock、方法调用、裸词。 */
+function isSafeMethodArg(arg: string): boolean {
+	return /^(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|[+-]?(?:0x[0-9a-f]+|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:[kmgt]b)?)|\$[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?(?:(?:\.[A-Za-z_]\w*)|(?:\[-?\d+\]))*)$/i.test(arg);
+}
+
+/** 拆方法实参：引号感知地按逗号切；括号/花括号/分号/管道/`::`/反引号一律拒。 */
+function parseMethodArgs(text: string): string[] | null {
+	if (text.trim() === "") return [];
+	const args: string[] = [];
+	let start = 0;
+	let quote: '"' | "'" | undefined;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (quote === '"') {
+			if (ch === '"') {
+				if (text[i + 1] === '"') i++;
+				else quote = undefined;
+			}
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'") {
+				if (text[i + 1] === "'") i++;
+				else quote = undefined;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		if (ch === ",") {
+			args.push(text.slice(start, i).trim());
+			start = i + 1;
+			continue;
+		}
+		if (ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === ";" || ch === "|" || ch === "&" || ch === "`" || (ch === "$" && text[i + 1] === "(")) return null;
+	}
+	if (quote) return null;
+	args.push(text.slice(start).trim());
+	if (args.some((arg) => arg === "" || !isSafeMethodArg(arg))) return null;
+	return args;
+}
+
+/** 从 start 起吃属性 `.Name`、索引 `[0]`、白名单方法 `.Trim()`；遇到其他字符返回链尾，
+ * 非法方法/实参返回 null。调用方用它切出「组后缀链」或「变量/字面量原子」。 */
+function readPostfixChain(text: string, start: number): number | null {
+	let i = start;
+	for (;;) {
+		let j = i;
+		while (j < text.length && /\s/.test(text[j])) j++;
+		if (text[j] === ".") {
+			if (text[j + 1] === ".") return i; // `..` 是范围运算符，不是属性链
+			const name = /^[A-Za-z_]\w*/.exec(text.slice(j + 1))?.[0];
+			if (!name) return null;
+			let k = j + 1 + name.length;
+			if (text[k] === "(") {
+				const close = findGroupClose(text.slice(k));
+				if (close < 0) return null;
+				const spec = READONLY_PURE_METHODS[name.toLowerCase()];
+				if (!spec) return null;
+				const args = parseMethodArgs(text.slice(k + 1, k + close));
+				if (args === null || args.length < spec[0] || args.length > spec[1]) return null;
+				i = k + close + 1;
+			} else {
+				i = k;
+			}
+			continue;
+		}
+		if (text[j] === "[") {
+			const index = /^-?\d+\]/.exec(text.slice(j + 1));
+			if (!index) return null;
+			i = j + 1 + index[0].length;
+			continue;
+		}
+		return i;
+	}
+}
+
+/** 段首子表达式的收窄语法：`( <安全的管道/命令> )` 后允许属性/索引/纯方法链，
+ * 再往后允许比较/算术尾巴（`-gt 0`、`-eq 'x'`、`-eq (Get-Content b).Count`）。
+ * 组内先按命令组判；不是命令组时按值表达式判（`(1)`、`($x)`、`(1 + 1)`）。
+ * 第二个/第 N 个括号组由 replaceReadonlyGroupOperands 按同样规则递归校验。 */
+function readonlyGroupAllowed(expression: string): boolean {
+	const close = findGroupClose(expression);
+	if (close < 0) return false;
+	const suffix = expression.slice(close + 1);
+	// 先吃掉属性/索引/纯方法链，剩下的必须是「操作符 + 值」尾巴
+	const chainEnd = readPostfixChain(suffix, 0);
+	if (chainEnd === null) return false;
+	const tail = suffix.slice(chainEnd);
+	if (!readonlyTailAllowed(tail)) return false;
+	const inner = expression.slice(1, close);
+	if (!inner.trim()) return false;
+	const segments = splitReadonlySegments(inner);
+	if (segments === null) return false;
+	if (segments.every(readonlySegmentAllowed)) return true;
+	return readonlyValueExpressionAllowed(inner);
+}
+
+/** 把尾巴里的第二个/第 N 个括号组（含属性/索引链）换成内部占位符，交给 tokenizeReadonlyTail /
+ * parseReadonlyTail 判外层运算符；每个组用 readonlyGroupAllowed 递归校验（组内命令、后缀方法调用、写命令都拦）。
+ * 引号内的括号不碰；未闭合引号/括号返回 null。 */
+function replaceReadonlyGroupOperands(tail: string): string | null {
+	let out = "";
+	let i = 0;
+	while (i < tail.length) {
+		const ch = tail[i];
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			let j = i + 1;
+			let closed = false;
+			while (j < tail.length) {
+				if (tail[j] === quote) {
+					if (tail[j + 1] === quote) {
+						j += 2;
+						continue;
+					}
+					j++;
+					closed = true;
+					break;
+				}
+				j++;
+			}
+			if (!closed) return null;
+			// 字符串后面可能接 .Trim() 等纯方法；把方法括号一起吃掉，别当成组
+			const end = readPostfixChain(tail, j);
+			if (end === null) return null;
+			out += tail.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === "(" || (ch === "@" && tail[i + 1] === "(")) {
+			const parenStart = ch === "(" ? i : i + 1;
+			const closeRel = findGroupClose(tail.slice(parenStart));
+			if (closeRel < 0) return null;
+			const close = parenStart + closeRel;
+			let j = close + 1;
+			// 组后缀的属性/索引/纯方法链；`.Delete()` 这类不在白名单的方法在 readPostfixChain 里就拒
+			const chainEnd = readPostfixChain(tail, j);
+			if (chainEnd === null) return null;
+			j = chainEnd;
+			const groupText = tail.slice(i, j);
+			const groupExpr = ch === "@" ? groupText.slice(1) : groupText;
+			if (!readonlyGroupAllowed(groupExpr)) return null;
+			out += ` ${READONLY_GROUP_TOKEN} `;
+			i = j;
+			continue;
+		}
+		// 变量/数字原子连同属性、索引、纯方法一起跳过；方法括号不能被当成组
+		const rest = tail.slice(i);
+		const variable = /^\$[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?/.exec(rest);
+		if (variable) {
+			const end = readPostfixChain(rest, variable[0].length);
+			if (end === null) return null;
+			out += rest.slice(0, end);
+			i += end;
+			continue;
+		}
+		const number = /^(?:0x[0-9a-f]+|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:[kmgt]b)?)/i.exec(rest);
+		if (number) {
+			const end = readPostfixChain(rest, number[0].length);
+			if (end === null) return null;
+			out += rest.slice(0, end);
+			i += end;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out;
+}
+
+/** 把尾巴切成运算符/原子/类型/逗号；裸词、方法调用、`::`、cast 都没有对应 token，直接返回 null。
+ * 数字不带正负号：`-1` 切成 `-` + `1`，让一元/二元由上下文决定。 */
+function tokenizeReadonlyTail(tail: string): ReadonlyTailToken[] | null {
+	const tokens: ReadonlyTailToken[] = [];
+	let i = 0;
+	while (i < tail.length) {
+		const ch = tail[i];
+		if (!ch) return null;
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			let j = i + 1;
+			let closed = false;
+			while (j < tail.length) {
+				if (tail[j] === quote) {
+					if (tail[j + 1] === quote) {
+						j += 2;
+						continue;
+					}
+					j++;
+					closed = true;
+					break;
+				}
+				j++;
+			}
+			if (!closed) return null;
+			const end = readPostfixChain(tail, j);
+			if (end === null) return null;
+			tokens.push({ kind: "atom", atom: "string", value: tail.slice(i, end) });
+			i = end;
+			continue;
+		}
+		const rest = tail.slice(i);
+		// 变量名最多一个作用域冒号（$env:FOO / $script:x）；`::` 静态成员不属于变量，留给后面报错
+		const base = /^\$[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?/.exec(rest);
+		if (base) {
+			const end = readPostfixChain(rest, base[0].length);
+			if (end === null) return null;
+			tokens.push({ kind: "atom", atom: "variable", value: rest.slice(0, end) });
+			i += end;
+			continue;
+		}
+		// 无符号数字：负号由一元 `-` 处理；指数里的符号仍属于数字（1e-3）
+		const number = /^(?:0x[0-9a-f]+|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:[kmgt]b)?)/i.exec(rest);
+		if (number) {
+			const end = readPostfixChain(rest, number[0].length);
+			if (end === null) return null;
+			tokens.push({ kind: "atom", atom: "number", value: rest.slice(0, end) });
+			i += end;
+			continue;
+		}
+		// 类型字面量只在 -is/-isnot/-as 右侧接受；`[IO.File]::x` 的 :: 后面没有 token
+		const type = /^\[[A-Za-z_][\w.]*(?:\[\])?\]/.exec(rest);
+		if (type) {
+			tokens.push({ kind: "type", value: type[0] });
+			i += type[0].length;
+			continue;
+		}
+		if (rest.startsWith(READONLY_GROUP_TOKEN)) {
+			tokens.push({ kind: "atom", atom: "group", value: READONLY_GROUP_TOKEN });
+			i += READONLY_GROUP_TOKEN.length;
+			continue;
+		}
+		const lower = rest.toLowerCase();
+		const op = READONLY_TAIL_OPERATORS.find((candidate) => lower.startsWith(candidate));
+		if (op) {
+			tokens.push({ kind: "operator", value: op });
+			i += op.length;
+			continue;
+		}
+		if (ch === ",") {
+			tokens.push({ kind: "comma", value: "," });
+			i++;
+			continue;
+		}
+		return null;
+	}
+	return tokens;
+}
+
+/** 尾巴语法：`二元运算符 表达式` 重复；表达式 = 一元前缀* + 原子。
+ * -replace/-split 后只吃字面量（逗号后也必须是字面量）；-is/-isnot/-as 后只吃类型字面量。 */
+function parseReadonlyTail(tokens: ReadonlyTailToken[]): boolean {
+	let i = 0;
+	const isLiteral = (token: ReadonlyTailToken | undefined): boolean => {
+		if (!token || token.kind !== "atom") return false;
+		return token.atom === "string" || token.atom === "number";
+	};
+	const parseExpression = (): boolean => {
+		while (i < tokens.length) {
+			const token = tokens[i];
+			if (!token || token.kind !== "operator" || !READONLY_TAIL_UNARY.has(token.value)) break;
+			i++;
+		}
+		const token = tokens[i];
+		if (!token || token.kind !== "atom") return false;
+		i++;
+		return true;
+	};
+	while (i < tokens.length) {
+		const token = tokens[i];
+		if (!token) return false;
+		if (token.kind === "comma") {
+			i++;
+			if (!parseExpression()) return false;
+			continue;
+		}
+		if (token.kind !== "operator" || !READONLY_TAIL_BINARY.has(token.value)) return false;
+		const op = token.value;
+		i++;
+		if (op === "-replace" || op === "-split") {
+			if (!isLiteral(tokens[i])) return false;
+			i++;
+			while (i < tokens.length && tokens[i]?.kind === "comma") {
+				i++;
+				if (!isLiteral(tokens[i])) return false;
+				i++;
+			}
+			continue;
+		}
+		if (op === "-is" || op === "-isnot" || op === "-as") {
+			if (tokens[i]?.kind !== "type") return false;
+			i++;
+			continue;
+		}
+		if (!parseExpression()) return false;
+	}
+	return true;
+}
+
+/** 组后尾巴：空串（只有属性/索引）或「二元运算符 + 表达式」序列；第二个/第 N 个括号组先递归校验并换成
+ * 占位符；不接方法调用、赋值、命令调用 */
+function readonlyTailAllowed(tail: string): boolean {
+	if (tail.trim() === "") return true;
+	const withGroups = replaceReadonlyGroupOperands(tail);
+	if (withGroups === null) return false;
+	const tokens = tokenizeReadonlyTail(withGroups);
+	return tokens !== null && parseReadonlyTail(tokens);
+}
+
+/** 值组：`(1)`、`($x)`、`(1 + 1)`。复用组后尾巴语法，用 `-eq` 把整段当右操作数；
+ * 命令组仍走 readonlySegmentAllowed，两条路都失败才拒。 */
+function readonlyValueExpressionAllowed(inner: string): boolean {
+	return readonlyTailAllowed("-eq " + inner);
+}
+
+/** 只读模式命令判定：含重定向/命令替换/反引号即拒；引号外（括号深度 0）按 | && ; & 换行
+ * 切段逐段判白名单（splitReadonlySegments）。段首子表达式只放行「白名单命令 + 属性/索引」，
+ * 方法调用/参数位括号/脚本块一律拒。引号未闭合或括号不配对整条拒（保守）。
+ * 纯函数，不读 env、不读文件 */
 export function checkReadonlyCommand(command: string): { ok: true } | { ok: false; reason: string } {
 	if (READONLY_REDIRECT.test(command)) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
 	const segments = splitReadonlySegments(command);
@@ -797,7 +1284,7 @@ function writeAudit(taskDir: string | undefined, verdict: "ALLOW" | "BLOCK", too
 	if (!taskDir) return;
 	try {
 		mkdirSync(taskDir, { recursive: true });
-		appendFileSync(join(taskDir, "paths.log"), `${new Date().toISOString()}\t${verdict}\t${tool}\t${detail.replace(/\s+/g, " ")}\n`, "utf8");
+		appendFileSync(join(taskDir, process.env.SUBAGENT_PRIVATE_STATE === "1" ? "scratch/paths.log" : "paths.log"), `${new Date().toISOString()}\t${verdict}\t${tool}\t${detail.replace(/\s+/g, " ")}\n`, "utf8");
 	} catch {
 		/* 审计失败不影响任务 */
 	}
@@ -850,6 +1337,12 @@ export default function (pi: { on: (name: string, fn: (event: any, ctx: any) => 
 	pi.on("tool_call", (event, ctx) => {
 		const toolName = String(event?.toolName ?? "?");
 		const input = event?.input;
+		// Runtime state belongs to Pi. A model-driven write/edit/render from a reader
+		// is refused even when its destination happens to be in that state directory.
+		if (readonlyShell && PATH_TOOLS.has(toolName) && pathChecks(toolName, input).some((p) => p.mode === "write")) {
+			writeAudit(taskDir, "BLOCK", toolName, "readonly");
+			return { block: true, reason: SANDBOX_READONLY_SHELL_TEXT };
+		}
 		if (roots.list.length === 0) {
 			if (readonlyShell) {
 				// 第二个洞：没有 SUBAGENT_TASK_DIR 派生的 reviewer 允许根为空，连要评审的 diff 都读不到——

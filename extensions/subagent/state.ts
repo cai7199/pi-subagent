@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
@@ -183,9 +183,15 @@ export interface TaskPaths {
 	status: string;
 	branch: string;
 	reportJson: string;
+	/** 子进程直写的 report 载荷；放在 scratch（M 目录），父侧结算时 rename 成 report.json。 */
+	reportPayload: string;
+	/** 子进程写的 report.md 草稿；同样放 scratch，父侧结算时 rename 成 report.md。 */
+	reportDraft: string;
 	reportMd: string;
 	qa: string;
 	pathsLog: string;
+	/** 终态回执的持久化投递 claim（见 delivery-claim.ts） */
+	deliveryClaim: string;
 	tmp: string;
 	/** rpc.ts 指给子进程的 npm 缓存（NPM_CONFIG_CACHE）：纯可重下产物，结束态回收时清 */
 	npmCache: string;
@@ -205,15 +211,42 @@ export function taskPaths(dir: string): TaskPaths {
 		status: join(dir, "status.txt"),
 		branch: join(dir, "branch.txt"),
 		reportJson: join(dir, "report.json"),
+		reportPayload: join(dir, "scratch", "report-payload.json"),
+		reportDraft: join(dir, "scratch", "report.md"),
 		reportMd: join(dir, "report.md"),
 		qa: join(dir, "qa.jsonl"),
 		pathsLog: join(dir, "paths.log"),
+		deliveryClaim: join(dir, "delivery.claim"),
 		tmp: join(dir, "tmp"),
 		npmCache: join(dir, ".npm-cache"),
 		stdoutLog: join(dir, "stdout.log"),
 		stderrLog: join(dir, "stderr.log"),
 		output: join(dir, "output.md"),
 	};
+}
+
+/**
+ * 子进程只写 scratch/report-payload.json 与 scratch/report.md；父侧在 report 工具结束/结算时
+ * 把它们改成 taskDir/report.json 与 taskDir/report.md。这样 taskDir 根不需要 M，也不会
+ * 暴露 tmp+rename 的中间态。
+ */
+export function settleReportArtifacts(paths: TaskPaths): void {
+	moveFile(paths.reportPayload, paths.reportJson);
+	moveFile(paths.reportDraft, paths.reportMd);
+}
+
+function moveFile(from: string, to: string): void {
+	if (!existsSync(from)) return;
+	try {
+		renameSync(from, to);
+	} catch {
+		try {
+			copyFileSync(from, to);
+			unlinkSync(from);
+		} catch {
+			/* 父侧对 taskDir 有整树 F；这里失败通常是磁盘/占用，留给调用方读 payload */
+		}
+	}
 }
 
 /**
@@ -224,7 +257,8 @@ export function taskPaths(dir: string): TaskPaths {
 export function qaTimedOut(taskDir: string, n: number): boolean {
 	let raw: string;
 	try {
-		raw = readFileSync(taskPaths(taskDir).qa, "utf8");
+		raw = [join(taskDir, "qa", "qa.jsonl"), taskPaths(taskDir).qa]
+			.filter((path) => existsSync(path)).map((path) => readFileSync(path, "utf8")).join("\n");
 	} catch {
 		return false;
 	}
