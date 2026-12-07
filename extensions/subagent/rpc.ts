@@ -46,12 +46,12 @@ export interface SpawnChildOptions {
 }
 
 /** 一次 spawn 的 argv/env 计划：spawnChild 只构造一次，重试与守卫报告共用。 */
-function planFor(opts: SpawnChildOptions): WorkerSpawnPlan {
+function planFor(opts: SpawnChildOptions, nodePermission = true): WorkerSpawnPlan {
 	return buildWorkerSpawn({
 		args: [opts.cli, ...opts.args],
 		env: opts.env ?? process.env,
 		writeRoots: readSubagentConfig().writeRoots,
-	});
+	}, { nodePermission });
 }
 
 /** 依赖树变化提示：每个 spawnChild 算一次（重试共用），首次只写快照不报。 */
@@ -72,6 +72,8 @@ export type LaunchDecision =
 
 export interface LaunchDecisionInput {
 	plan: WorkerSpawnPlan;
+	/** ACL 分支实际启动用的 plan；只读角色可传入不带 Node permission 的版本。 */
+	aclPlan?: WorkerSpawnPlan;
 	cwd: string;
 	repo?: string;
 	env: NodeJS.ProcessEnv;
@@ -97,7 +99,7 @@ export function decideLaunch(input: LaunchDecisionInput): LaunchDecision {
 	if (process.platform !== "win32") return { kind: "fallback", role, isolation: fallbackIsolation, reason: "Windows ACL isolation is unavailable on this platform" };
 	try {
 		const prepared = prepareLowPrivSpawn({
-			plan, cwd, role, config: lowPrivConfigFromEnv({ ...process.env, ...env }), repo: input.repo,
+			plan: input.aclPlan ?? plan, cwd, role, config: lowPrivConfigFromEnv({ ...process.env, ...env }), repo: input.repo,
 			worktree: env.SUBAGENT_WORKTREE, writeRoots: config.writeRoots,
 		});
 		return { kind: "acl", role, isolation: role === "worker" ? "os-write" : "os-readonly", prepared };
@@ -158,13 +160,17 @@ class ChildHandle extends EventEmitter {
 		// 03：argv/env 统一由 buildWorkerSpawn 构造（permission model 白名单 + PI_RELEASES），
 		// 守卫报告行落 <taskDir>/paths.log 首行；两者失败都不影响 spawn 本身
 		const env = opts.env ?? process.env;
-		const decision = decideLaunch({ plan, cwd: opts.cwd, repo: opts.repo, env, retryReason: fallbackReason });
+		const role = lowPrivRoleFor(String(env.SUBAGENT_SHELL ?? ""), String(env[SUBAGENT_ENV_KEY] ?? ""));
+		// 只读角色走 ACL 时，Node 权限模型与 ACL 的文件边界重叠；ACL 分支用不带
+		// permission flags 的 plan，回退分支（text-only）仍保留 Node 白名单。
+		const aclPlan = role === "explorer" || role === "reviewer" ? planFor(opts, false) : plan;
+		const decision = decideLaunch({ plan, aclPlan, cwd: opts.cwd, repo: opts.repo, env, retryReason: fallbackReason });
 		this.isolation = decision.isolation;
 		if (decision.kind === "fallback") {
 			plan.env.SUBAGENT_SHELL = decision.role === "worker" ? "write" : "readonly";
 			this.isolationReason = decision.reason;
 		}
-		this.guardReport = writeGuardLine(plan, realRunner, decision.kind === "acl");
+		this.guardReport = writeGuardLine(decision.kind === "acl" ? aclPlan : plan, realRunner, decision.kind === "acl");
 		this.depsNotice = depsNotice;
 		if (decision.kind === "acl") {
 			this.lowPrivCleanup = decision.prepared.cleanup;
@@ -658,11 +664,12 @@ export interface WorkerSpawnPlan {
 /** `--allow-net` 只有 Node 24+ 认识；Node 22 上带它 spawn 直接 `bad option: --allow-net` 退出（exit 9）。 */
 const NET_ALLOW_FLAG = process.allowedNodeEnvironmentFlags.has("--allow-net") ? ["--allow-net"] : [];
 
-export function buildWorkerSpawn(input: WorkerSpawnInput): WorkerSpawnPlan {
+export function buildWorkerSpawn(input: WorkerSpawnInput, spawnOpts: { nodePermission?: boolean } = {}): WorkerSpawnPlan {
 	const env: NodeJS.ProcessEnv = { ...input.env };
 	const taskDir = (input.taskDir ?? env.SUBAGENT_TASK_DIR) || undefined;
 	const worktree = (input.worktree ?? env.SUBAGENT_WORKTREE) || undefined;
 	const guard = String(input.guard ?? env.SUBAGENT_DEPS_GUARD ?? "on").trim().toLowerCase();
+	const nodePermission = spawnOpts.nodePermission ?? true;
 	// npm 的默认缓存是 ~/.npm/_cacache，不在子代理的写白名单里——不指定就 ERR_ACCESS_DENIED
 	// （`npm view` 直接失败，worker 只能自己清 NODE_OPTIONS 绕）。
 	// 指到 taskDir 下：权限面不扩大，缓存随任务目录一起清掉。
@@ -684,6 +691,13 @@ export function buildWorkerSpawn(input: WorkerSpawnInput): WorkerSpawnPlan {
 	if (guard === "off") {
 		if (gateOption) env.NODE_OPTIONS = inheritedOptions ? `${inheritedOptions} ${gateOption}` : gateOption;
 		return { args: input.args, env, permission: "off", taskDir };
+	}
+	if (!nodePermission) {
+		if (gateOption) env.NODE_OPTIONS = inheritedOptions ? `${inheritedOptions} ${gateOption}` : gateOption;
+		// ACL 分支仍需要 PI_RELEASES 让子进程解析到同一发行版依赖树。
+		const releasesRoot = depsDir ? releasesRootOf(depsDir) : undefined;
+		if (releasesRoot) env.PI_RELEASES = releasesRoot;
+		return { args: input.args, env, permission: "off", depsDir, taskDir };
 	}
 	const flags = [
 		"--permission",
