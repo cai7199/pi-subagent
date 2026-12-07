@@ -641,13 +641,13 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 	const tail = stripGitGlobalOptions(args);
 	const sub = (tail[0] ?? "").toLowerCase();
 	if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
-	const third = (tail[1] ?? "").toLowerCase();
+	const third = unquoteReadonlyToken(tail[1] ?? "").toLowerCase();
 	// 除第三个 token 外，后面任何一个「改 ref」标志也要拦（`git branch -a -d x`）。
 	const refSafe = !tail.slice(1).some(gitRefWriteFlag);
 	switch (sub) {
-		case "branch": return refSafe && GIT_BRANCH_ARGS.has(third);
-		case "tag": return refSafe && GIT_TAG_ARGS.has(third);
-		case "remote": return GIT_REMOTE_ARGS.has(third);
+		case "branch": return refSafe && gitBranchArgAllowed(third);
+		case "tag": return refSafe && gitTagArgAllowed(third);
+		case "remote": return gitRemoteArgAllowed(third);
 		case "worktree": return third === "list";
 		case "stash": return third === "list";
 		default: return true;
@@ -733,9 +733,27 @@ const GIT_READONLY_SUBCOMMANDS = new Set([
 	"cat-file", "blame", "describe", "shortlog",
 	"branch", "tag", "remote", "worktree", "stash",
 ]);
-const GIT_BRANCH_ARGS = new Set(["", "-a", "--list", "-r", "--remotes"]);
-const GIT_TAG_ARGS = new Set(["", "-l", "--list"]);
-const GIT_REMOTE_ARGS = new Set(["-v", "--verbose"]);
+function gitBranchArgAllowed(third: string): boolean {
+	if (third === "") return true;
+	// 只读短选项可簇写：-av、-rv、-vv 等。d/D/m/M/c/C/f/t/u 都不在其中。
+	if (/^-[arilqv]+$/.test(third)) return true;
+	if (third === "--all" || third === "--list" || third === "--remotes" || third === "--verbose" ||
+		third === "--show-current" || third === "--no-color" || third === "--no-abbrev" ||
+		third === "--no-column" || third === "--omit-empty" || third === "--ignore-case" || third === "--quiet") return true;
+	return /^--(?:contains|merged|no-merged|points-at|format|sort|color|column|abbrev)(?:=|$)/.test(third);
+}
+
+function gitTagArgAllowed(third: string): boolean {
+	if (third === "") return true;
+	// -n / -n5 列出注解行数；-l/-i 可簇写。
+	if (/^-n\d*$/.test(third) || /^-[lin]+$/.test(third)) return true;
+	if (third === "--list" || third === "--no-column" || third === "--omit-empty" || third === "--ignore-case") return true;
+	return /^--(?:contains|points-at|format|sort|color|column|abbrev)(?:=|$)/.test(third);
+}
+
+function gitRemoteArgAllowed(third: string): boolean {
+	return third === "" || third === "-v" || third === "--verbose" || third === "show" || third === "get-url";
+}
 /**
  * branch / tag 上「改 ref」的长标志：删、移、拷、强改、改上游。
  * 只看第三个 token 不够——`git branch -a -d x` 的第三个是 -a，删分支的命令就这样过闸了。
@@ -785,6 +803,28 @@ type ReadonlyTailToken =
 	| { kind: "operator"; value: string }
 	| { kind: "comma"; value: "," };
 
+/** 只读参数切分：按空白切，引号内的空白不切；引号字符保留在 token 里，
+ * 供后续 `unquoteReadonlyToken` / 引号字符串判断使用。PowerShell 的 `''` 转义不特殊处理：
+ * 它不会引入空白，token 边界仍正确。 */
+function splitReadonlyArgs(body: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: '"' | "'" | undefined;
+	for (const ch of body) {
+		if (quote) {
+			current += ch;
+			if (ch === quote) quote = undefined;
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+			current += ch;
+		} else if (/\s/.test(ch)) {
+			if (current) { tokens.push(current); current = ""; }
+		} else current += ch;
+	}
+	if (current) tokens.push(current);
+	return tokens;
+}
+
 /** 单段判定：前置 & 只接字面量命令名；段首 `(...)` / `@(...)` 只放行白名单命令 +
  * 属性/索引/比较算术尾巴；普通命令的首 token 在表内 + git 子命令校验 + node/npm/tsc 的只读参数表 */
 function readonlySegmentAllowed(segment: string): boolean {
@@ -816,7 +856,7 @@ function readonlySegmentAllowed(segment: string): boolean {
 	if (!rule) return false;
 	// 参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）。
 	if (hasUnquotedEvalChar(body)) return false;
-	const tokens = body.split(/\s+/).filter(Boolean);
+	const tokens = splitReadonlyArgs(body);
 	// 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
 	// 可能把 scriptblock 传进去，只读模式一律拒。普通命令参数位的 hasUnquotedEvalChar 只看括号/花括号，
 	// 挡不住 `Select-Object -Property $sb`；实测 Sort/Select/Measure -Property $sb、Format-* -GroupBy $sb 会执行脚本块。
