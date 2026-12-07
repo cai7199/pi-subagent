@@ -71,7 +71,7 @@ const PIP_PATTERN = /(?:^|[\s;&|(`])pip3?\s+install\b/i;
 /**
  * npx / `npm exec` 的取舍：不全拦——npx 是一次性调本地已装二进制的合法常用法（`npx tsc --noEmit`、`npx eslint .`）；
  * 只拦「下载并执行远端包」的形态：前置标志带 `-y|--yes`（免确认直接装）或 `-p|--package`（指名包下载），
- * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读 shell 的 READONLY_FIRST_TOKENS 里，
+ * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读表 READONLY_RULES 里，
  * 只读形态（explorer）由 :389 白名单天然拦死，这里只收紧 worker 写模式。
  */
 /** `npx -y pkg` / `npx --yes pkg` / `npm exec -y x`：-y/--yes 不带参，后面任意 token 都是远端包名 */
@@ -126,7 +126,7 @@ const RELEASE_BLOCKERS: RegExp[] = [RELEASE_MUTATION, COREPACK_MUTATION];
  * 2) `iex` / `invoke-expression`（含管道喂入）；
  * 3) `Start-Process` 带执行类标志：-File/-Path 直接执行文件；-ArgumentList/-Arguments 携带参数执行
  *    （如 `Start-Process choco -ArgumentList 'install','foo'`——install 动词隔着 -ArgumentList，安装否决表够不到它）。
- * 不动 READONLY_FIRST_TOKENS：iwr/curl/Start-* 本就不在只读首 token 白名单里，explorer 侧由 :389 白名单天然拦死。
+ * 不动 READONLY_RULES：iwr/curl/Start-* 本就不在只读表里，explorer 侧由 :389 白名单天然拦死。
  */
 const DOWNLOAD_EXEC_PATTERN =
 	/\b(?:iwr|invoke-webrequest|curl|wget|certutil)\b[^;&|]*\b(?:https?:|\/\/)[^;&|]*[;&|]|\|?\s*(?:iex|invoke-expression)\b|\bstart-process\b[^;&|]*\s-(?:file|path|argumentlist|arguments)/i;
@@ -611,25 +611,76 @@ export function checkCommand(
 	return { ok: true };
 }
 
-/** 首 token 白名单（小写）。不在表里一律拒绝——包括 pwsh/powershell/cmd/bash/python 等 shell 解释器（防嵌套绕过） */
-const READONLY_FIRST_TOKENS = new Set([
-	"git",
-	"rg",
-	"ls", "dir", "get-childitem", "get-content", "select-string", "findstr", "get-command",
-	"get-location", "get-item", "test-path", "resolve-path",
+/** 首 token 规则表（小写）：命令名 → 参数校验器。不在表里一律拒绝——包括
+ * pwsh/powershell/cmd/bash/python 等 shell 解释器（防嵌套绕过）。默认命令用 allowAnyArgs，
+ * 需要收紧参数的命令（git/node/npm/tsc）挂自己的校验器；查一次表即可完成分发。 */
+type ReadonlyRule = (tokens: string[]) => boolean;
+const allowAnyArgs: ReadonlyRule = () => true;
+
+function readonlyGitAllowed(tokens: string[]): boolean {
+	const args = tokens.slice(1);
+	// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
+	// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
+	// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）。
+	// `-O<pager>` / `--open-files-in-pager=<pager>` 会让 git 启动任意原生程序（长选项还接受唯一前缀缩写），
+	// 实测 `git grep -O"cmd /c calc" foo` 能过闸，按前缀一并拒。
+	if (args.some((t) => {
+		const x = t.replace(/^['"']+|['"']+$/g, "");
+		return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output" || x.startsWith("-O") || x.startsWith("--open");
+	})) return false;
+	// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
+	// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
+	const tail = stripGitGlobalOptions(args);
+	const sub = (tail[0] ?? "").toLowerCase();
+	if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
+	const third = (tail[1] ?? "").toLowerCase();
+	// 除第三个 token 外，后面任何一个「改 ref」标志也要拦（`git branch -a -d x`）。
+	const refSafe = !tail.slice(1).some(gitRefWriteFlag);
+	switch (sub) {
+		case "branch": return refSafe && GIT_BRANCH_ARGS.has(third);
+		case "tag": return refSafe && GIT_TAG_ARGS.has(third);
+		case "remote": return GIT_REMOTE_ARGS.has(third);
+		case "worktree": return third === "list";
+		case "stash": return third === "list";
+		default: return true;
+	}
+}
+
+function readonlyNodeAllowed(tokens: string[]): boolean {
+	// 仅 `--version`/`-v`：`-e`/`-p`/`--eval`/`--print` 与任何脚本路径都拒
+	const args = tokens.slice(1);
+	return args.length > 0 && args.every((t) => { const x = t.toLowerCase(); return x === "--version" || x === "-v"; });
+}
+
+function readonlyNpmAllowed(tokens: string[]): boolean {
+	// 仅 `ls` / `--version`：install/ci/run/exec 拒
+	const t1 = (tokens[1] ?? "").toLowerCase();
+	return tokens.length === 2 && (t1 === "ls" || t1 === "--version");
+}
+
+function readonlyTscAllowed(tokens: string[]): boolean {
+	// 仅 `--version`：`-p`/`--build` 会写 .tsbuildinfo，拒
+	return tokens.length === 2 && tokens[1] === "--version";
+}
+
+const READONLY_RULES = new Map<string, ReadonlyRule>([
+	["git", readonlyGitAllowed],
+	["rg", allowAnyArgs],
+	["ls", allowAnyArgs], ["dir", allowAnyArgs], ["get-childitem", allowAnyArgs], ["get-content", allowAnyArgs], ["select-string", allowAnyArgs], ["findstr", allowAnyArgs], ["get-command", allowAnyArgs],
+	["get-location", allowAnyArgs], ["get-item", allowAnyArgs], ["test-path", allowAnyArgs], ["resolve-path", allowAnyArgs],
 	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
-	"cd", "set-location", "sl", "push-location", "pop-location",
+	["cd", allowAnyArgs], ["set-location", allowAnyArgs], ["sl", allowAnyArgs], ["push-location", allowAnyArgs], ["pop-location", allowAnyArgs],
 	// 只读管道尾段 cmdlet（task-14 缺口：`Get-ChildItem … | Select-Object -First 30` 实测被拒）。
 	// 注意：`-Property @{e={…}}`、`-GroupBy {…}` 这类参数是 PowerShell 会真实求值的脚本块，
 	// 参数面本身不保证只读；安全由 hasUnquotedEvalChar（普通命令参数位的括号/花括号一律拒）
 	// 与 readonlyGroupAllowed（段首子表达式只放行属性/索引）兜住，这里只收普通参数是字符串/数值/开关的用法。
-	"select-object", "sort-object", "format-table", "format-list", "measure-object", "out-string", "out-null", "get-member", "convertto-json", "convertfrom-json",
+	["select-object", allowAnyArgs], ["sort-object", allowAnyArgs], ["format-table", allowAnyArgs], ["format-list", allowAnyArgs], ["measure-object", allowAnyArgs], ["out-string", allowAnyArgs], ["out-null", allowAnyArgs], ["get-member", allowAnyArgs], ["convertto-json", allowAnyArgs], ["convertfrom-json", allowAnyArgs],
 	// 边界：Where-Object / ForEach-Object 绝不能加进这张表——它们的 { … } 脚本块会被 PowerShell
 	// 真实求值，块内可调用 Remove-Item / Set-Content 等写命令，加白等于给只读闸开洞（逐段判定
 	// 只看每段首 token，块内内容不可见，故按首 token 一律拒）。别名（where = Where-Object）与
 	// 全称一样会执行脚本块，一律不进表——小写别名曾漏网，实测 `Get-ChildItem | where { Remove-Item … }`
 	// 被放行，已删
-	"node", "npm", "tsc",
+	["node", readonlyNodeAllowed], ["npm", readonlyNpmAllowed], ["tsc", readonlyTscAllowed],
 ]);
 
 /** 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
@@ -743,68 +794,28 @@ function readonlySegmentAllowed(segment: string): boolean {
 		if (body !== trimmed) return false; // & @(...) 同样是执行求值结果
 		return readonlyGroupAllowed(body.slice(1)); // 去掉 @，按普通组判
 	}
-	// 普通命令：参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）
+	// 普通命令：先取首 token 查表；不在表里直接拒，连 split/filter 都不做。
+	// 剥首 token 的引导引号：`'Get-Content' x` 按去掉引号后的名字判。
+	const firstSep = body.search(/\s/);
+	const exe = (firstSep === -1 ? body : body.slice(0, firstSep)).replace(/^['"]+/g, "").replace(/['"]+$/, "").toLowerCase();
+	const rule = READONLY_RULES.get(exe);
+	if (!rule) return false;
+	// 参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）。
 	if (hasUnquotedEvalChar(body)) return false;
 	const tokens = body.split(/\s+/).filter(Boolean);
-	const i = 0; // 前置 & 已剥离，索引从 0 开始；下面的 git/node 分支沿用
-	// 剥首 token 的引导引号：`'Get-Content' x` 按去掉引号后的名字判
-	const exe = (tokens[0] ?? "").replace(/^['"]+/g, "").replace(/['"]+$/, "").toLowerCase();
-	if (!READONLY_FIRST_TOKENS.has(exe)) return false;
 	// 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
 	// 可能把 scriptblock 传进去，只读模式一律拒。普通命令参数位的 hasUnquotedEvalChar 只看括号/花括号，
 	// 挡不住 `Select-Object -Property $sb`；实测 Sort/Select/Measure -Property $sb、Format-* -GroupBy $sb 会执行脚本块。
 	if (READONLY_SCRIPTBLOCK_CMDLETS.has(exe)) {
-		for (const token of tokens.slice(i + 1)) {
+		for (const token of tokens.slice(1)) {
 			if (/^["']/.test(token)) continue;
 			if (/[$@]|scriptblock/i.test(token)) return false;
 		}
 	}
-	for (const token of tokens.slice(i + 1)) {
+	for (const token of tokens.slice(1)) {
 		if (READONLY_WRITE_FLAG.test(token)) return false;
 	}
-	if (exe === "git") {
-		// `git -c core.pager=` / `--config` 覆盖、`diff --no-index` 造文件、`-o`（`--output` 简写，
-		// `git diff -o out.txt` 会写文件）：只读模式一律拒（PLAN §8）。注意 rg 的 `-o` 是 only-matching（只读），不在这里误伤；
-		// 按原始大小写匹配（git 标志大小写敏感）：`-C`（repo 路径，后由 GIT_GLOBAL_OPTIONS 剥离）不等于 `-c`（config 覆盖，拒）。
-		// `-O<pager>` / `--open-files-in-pager=<pager>` 会让 git 启动任意原生程序（长选项还接受唯一前缀缩写），
-		// 实测 `git grep -O"cmd /c calc" foo` 能过闸，按前缀一并拒。
-		if (tokens.slice(i + 1).some((t) => {
-			const x = t.replace(/^['"']+|['"']+$/g, "");
-			return x === "-c" || x === "--config" || x === "--no-index" || x === "-o" || x === "--output" || x.startsWith("-O") || x.startsWith("--open");
-		})) return false;
-		// 子命令前剥离全局选项（-C <path> 等，GIT_GLOBAL_OPTIONS），再按子命令白名单校验：
-		// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
-		const args = tokens.slice(i + 1);
-		const tail = stripGitGlobalOptions(args);
-		const sub = (tail[0] ?? "").toLowerCase();
-		if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
-		const third = (tail[1] ?? "").toLowerCase();
-		// 除第三个 token 外，后面任何一个「改 ref」标志也要拦（`git branch -a -d x`）。
-		const refSafe = !tail.slice(1).some(gitRefWriteFlag);
-		switch (sub) {
-			case "branch": return refSafe && GIT_BRANCH_ARGS.has(third);
-			case "tag": return refSafe && GIT_TAG_ARGS.has(third);
-			case "remote": return GIT_REMOTE_ARGS.has(third);
-			case "worktree": return third === "list";
-			case "stash": return third === "list";
-			default: return true;
-		}
-	}
-	if (exe === "node") {
-		// 仅 `--version`/`-v`：`-e`/`-p`/`--eval`/`--print` 与任何脚本路径都拒
-		const args = tokens.slice(i + 1);
-		return args.length > 0 && args.every((t) => { const x = t.toLowerCase(); return x === "--version" || x === "-v"; });
-	}
-	if (exe === "npm") {
-		// 仅 `ls` / `--version`：install/ci/run/exec 拒
-		const t1 = (tokens[i + 1] ?? "").toLowerCase();
-		return tokens.length === i + 2 && (t1 === "ls" || t1 === "--version");
-	}
-	if (exe === "tsc") {
-		// 仅 `--version`：`-p`/`--build` 会写 .tsbuildinfo，拒
-		return tokens.length === i + 2 && tokens[i + 1] === "--version";
-	}
-	return true;
+	return rule(tokens);
 }
 
 /** 引号感知切段：`|` / `;` / `&&` / 单个 `&` / 换行 在引号外且括号深度 0 时切段；
