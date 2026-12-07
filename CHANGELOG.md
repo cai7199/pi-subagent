@@ -1,10 +1,16 @@
 # Changelog
 
-## 0.1.8 — 2026-12-07
+## 0.1.8 — 2026-12-08
 
 ### Fixed
 
 - Subagent children that load `billion-context` no longer exit at startup under the Node permission model: the child's bili sessions directory now points into the task directory instead of `%USERPROFILE%\.local\share`, which is outside `--allow-fs-write`. The failure surfaced as `child process exited (exit=1)` with `ERR_ACCESS_DENIED` on `billion-context\sessions\index.db`.
+
+### Changed
+
+- Configuration moved under `<agentDir>/subagent/`: `subagent.json` and `subagent-lowpriv.json`, with a package-local fallback at `<package>/local.<name>` (`local.subagent.json`, `local.subagent-lowpriv.json`). Lookup is `SUBAGENT_CONFIG_DIR` → user directory → package-local file; the first existing file wins. Package-local files are git-ignored and excluded from the published package.
+- `subagent.json` now owns `agentsDir`, the `acl` switch and `writeRoots`; relative paths resolve against the config file's directory. `subagent-lowpriv.json` keeps only ACL details and no longer has an `enabled` field.
+- The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are never read as active configuration.
 
 ## 0.1.7 — 2026-12-07
 

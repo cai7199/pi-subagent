@@ -1,0 +1,8 @@
+{
+  "_readme": "Copy to <agentDir>/subagent/subagent.json, or to <repo>/local/config/subagent/subagent.json for a source checkout. Relative paths resolve against this file's directory.",
+  "agentsDir": "agents",
+  "acl": false,
+  "writeRoots": [
+    "state"
+  ]
+}

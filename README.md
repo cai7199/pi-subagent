@@ -76,7 +76,7 @@ Default: `<agentDir>/agents` (usually `~/.pi/agent/agents`). If that directory i
 
 When your directory exists, it is the directory that is read. It does not inherit the package's agent files, so copy `reviewer.md` into it to use the bundled reviewer alongside your own agents.
 
-To use a different directory, create `<agentDir>/subagent.json`:
+To use a different directory, create `<agentDir>/subagent/subagent.json`:
 
 ```json
 {
@@ -84,10 +84,40 @@ To use a different directory, create `<agentDir>/subagent.json`:
 }
 ```
 
-A relative value resolves against `<agentDir>`. Only `<agentDir>/subagent.json` is read; the old `<agentDir>/99extensions.json` is ignored.
+A relative value resolves against the config file's directory (`<agentDir>/subagent`). A source checkout or package checkout may also carry `local.subagent.json` at the package root; it is used when the user-level file is absent. That local file is git-ignored and never published with the package.
 
 If the configured directory is unreadable, loading falls back to `<agentDir>/agents`, then to the package's `agents/` directory.
 
+## Configuration
+
+Two files live in `<agentDir>/subagent/` (`agentDir` is `PI_CODING_AGENT_DIR`, usually `~/.pi/agent`):
+
+```
+<agentDir>/subagent/subagent.json
+<agentDir>/subagent/subagent-lowpriv.json
+```
+
+Both are looked up in this order:
+
+1. `SUBAGENT_CONFIG_DIR` (explicit directory, mainly for tests/temporary setups)
+2. `<agentDir>/subagent/`
+3. `<package>/local.<name>` (package-local development config; ignored by git and excluded from npm)
+
+The first existing file wins; fields are not merged across locations. Published packages include `subagent.example.json` and `subagent-lowpriv.example.json`; examples are never read as active configuration.
+
+`subagent.json` controls the roster, the ACL switch and extra write roots:
+
+```json
+{
+  "agentsDir": "agents",
+  "acl": false,
+  "writeRoots": ["state"]
+}
+```
+
+`writeRoots` are process-level write roots for the child; each entry includes its subtree. They are resolved against the config file's directory. This does not widen the model's tool-call write boundary: agent tools still write only inside the task worktree.
+
+`subagent-lowpriv.json` only carries ACL details (`user`, `home`, `workerUser`, `bridge`, `tooling`, ...). ACL is enabled by `subagent.json`'s `acl` field, not by this file. The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are not read automatically.
 ## Skills
 
 Pi already knows which skills the current profile can load. The parent reads the `<available_skills>` table from its system prompt and maps each declared bare name to that skill's absolute `SKILL.md` path. The child is started with `--no-skills` and receives only the resolved paths via `--skill`.

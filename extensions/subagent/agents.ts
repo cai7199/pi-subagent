@@ -9,6 +9,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { agentDir } from "../lib/agent-dir.ts";
+import { readSubagentConfig } from "./config.ts";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "../lib/host.ts";
@@ -87,18 +88,6 @@ export function moduleDir(): string | undefined {
 
 export { agentDir };
 
-function configOverrideAgentsDir(): string | undefined {
-	try {
-		const file = join(agentDir(), "subagent.json");
-		if (!existsSync(file)) return undefined;
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as { agentsDir?: unknown };
-		const dir = parsed.agentsDir;
-		return typeof dir === "string" && dir.trim().length > 0 ? dir.trim() : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 /** 目录存在且真的能列出来才算可用；没权限 / 路径是文件都走回落。 */
 function readableDir(dir: string): boolean {
 	try {
@@ -116,16 +105,16 @@ export function bundledAgentsDir(): string {
 
 /**
  * agent 目录解析顺序：
- * 1. `<agentDir>/subagent.json` 的 `agentsDir`
+ * 1. `subagent.json` 的 `agentsDir`（相对路径按配置文件目录解析）
  * 2. `<agentDir>/agents`（存在且可读）
  * 3. 随包 `agents/`（默认配置，含 reviewer）
  *
  * 显式目录不可读时继续回落：一个拼错的路径不该让整个名册只剩内置项。
  */
 export function agentsDir(): string {
-	const override = configOverrideAgentsDir();
-	if (override) {
-		const resolved = isAbsolute(override) ? override : resolve(agentDir(), override);
+	const config = readSubagentConfig();
+	if (config.agentsDir) {
+		const resolved = isAbsolute(config.agentsDir) ? config.agentsDir : resolve(config.dir, config.agentsDir);
 		if (readableDir(resolved)) return resolved;
 	}
 	const user = join(agentDir(), "agents");

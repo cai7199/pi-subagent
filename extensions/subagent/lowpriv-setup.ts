@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { depsDirOfCli, resolveDepsDir } from "./deps-guard.ts";
 import { LOWPRIV_BRIDGE_VERSION, lowPrivConfigFile, lowPrivConfigFromEnv, type LowPrivRuntimeConfig } from "./lowpriv-config.ts";
+import { enableSubagentAcl, readSubagentConfig } from "./config.ts";
 
 export type SetupStatus = "off" | "ready" | "setup-required" | "misconfigured";
 
@@ -68,10 +69,10 @@ function runCommand(file: string, args: string[], timeoutMs: number, env?: NodeJ
 
 interface CheckLocation { configFile: string; bridge: string; }
 function location(env: NodeJS.ProcessEnv): CheckLocation {
-	return { configFile: lowPrivConfigFile(), bridge: lowPrivConfigFromEnv(env)?.bridgeExe ?? "" };
+	return { configFile: lowPrivConfigFile(), bridge: lowPrivConfigFromEnv(env).bridgeExe };
 }
 function setupReport(loc: CheckLocation, version?: string): SetupReport {
-	if (!loc.bridge) return { ...loc, status: "off" };
+	if (!readSubagentConfig().acl || !loc.bridge) return { ...loc, status: "off" };
 	if (version?.trim() === LOWPRIV_BRIDGE_VERSION) return { ...loc, status: "ready" };
 	return { ...loc, status: "setup-required", reason: "AppContainer bridge or profile requires /subagent-setup" };
 }
@@ -100,14 +101,17 @@ export function formatSetupStatus(report: SetupReport): string {
 
 export function buildSetupCommand(config: LowPrivRuntimeConfig | undefined): { file: string; args: string[] } {
 	const tooling = config?.tooling ?? depsDirOfCli(process.env.PI_SUBAGENT_CLI ?? process.argv[1]) ?? resolveDepsDir();
+	const writeRoots = readSubagentConfig().writeRoots;
 	return { file: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", setupScriptPath(),
 		"-ConfigPath", lowPrivConfigFile(), "-BridgeSource", fileURLToPath(new URL("./native/lowpriv-bridge.cs", import.meta.url)),
 		"-BridgeExe", config?.bridgeExe ?? fileURLToPath(new URL("./native/lowpriv-bridge.exe", import.meta.url)), "-LogPath", setupLogPath(),
-		"-Extensions", fileURLToPath(new URL("../", import.meta.url)), ...(tooling ? ["-Tooling", tooling] : []), ...(config?.tooling ? ["-PersistTooling"] : [])] };
+		"-Extensions", fileURLToPath(new URL("../", import.meta.url)), ...(tooling ? ["-Tooling", tooling] : []), ...(config?.tooling ? ["-PersistTooling"] : []),
+		...(writeRoots.length ? ["-WriteRoots", ...writeRoots] : [])] };
 }
 export async function runLowPrivSetupAsync(env = process.env, timeoutMs = 180000): Promise<SetupRunResult> {
 	const launch = buildSetupCommand(lowPrivConfigFromEnv(env));
 	const result = await runCommand(launch.file, launch.args, timeoutMs, env);
+	if (result.status === 0) enableSubagentAcl();
 	return { ok: result.status === 0, status: result.status ?? 1, output: (result.stdout + result.stderr).trim() };
 }
 export const verifyLowPrivSetupAsync = inspectLowPrivSetupAsync;

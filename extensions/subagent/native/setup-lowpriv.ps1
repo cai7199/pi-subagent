@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory=$true)][string]$LogPath,
     [string]$Extensions = "",
     [string]$Tooling = "",
-    [switch]$PersistTooling
+    [switch]$PersistTooling,
+    [string[]]$WriteRoots = @()
 )
 $ErrorActionPreference='Stop'
 $staged = $null
@@ -33,6 +34,14 @@ try {
         & $staged --setup-runtime @readRoots
         if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
     }
+    if ($WriteRoots) {
+        foreach ($root in $WriteRoots) {
+            if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
+            # 显式写根：一次性递归授 M（含子树）；运行时只加根，新文件靠继承。
+            & icacls $root /grant ('*' + $packageSid + ':(OI)(CI)M') /T | Out-Null
+            if ($LASTEXITCODE) { throw ('Unable to grant write access: ' + $root) }
+        }
+    }
     $check = Join-Path $env:SystemRoot 'System32\CheckNetIsolation.exe'
     $allowed = (& $check LoopbackExempt -s | Out-String)
     if ($LASTEXITCODE -or $allowed -notmatch [regex]::Escape($packageSid)) {
@@ -41,7 +50,7 @@ try {
         if ($rule.ExitCode) { throw 'Unable to enable local model endpoints for this package' }
     }
     Install-File $staged $BridgeExe
-    $config = [ordered]@{ enabled=$true; bridge=$BridgeExe }
+    $config = [ordered]@{ bridge=$BridgeExe }
     if ($PersistTooling -and $Tooling) { $config.tooling = $Tooling }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $stagedConfig = $ConfigPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'

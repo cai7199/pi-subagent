@@ -2,3 +2,6 @@ node_modules/
 *.tgz
 .tmp*
 *.log
+# 包内本地配置：开发机用，不进公开仓、不进 npm 包
+local.subagent.json
+local.subagent-lowpriv.json

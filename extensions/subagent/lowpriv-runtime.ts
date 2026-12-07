@@ -184,6 +184,8 @@ export interface LowPrivPlan {
 	parentAgent: string;
 	readRoots: string[];
 	writable: string[];
+	/** 显式写根（subagent.json.writeRoots）：运行时只建/授根本身，已有子树的递归授权在 setup 完成。 */
+	extraWritable: string[];
 	stdioShim: string;
 	bridgeExe: string;
 }
@@ -191,7 +193,7 @@ export interface LowPrivPlan {
 /** 校验路径/能力并算出读写根；ACL 不可用抛 LowPrivUnavailableError，配置错误抛普通 Error。 */
 export function planLowPrivSpawn(input: {
 	plan: WorkerSpawnPlan; cwd: string; role: IsolationRole; config: LowPrivRuntimeConfig;
-	repo?: string; worktree?: string; run?: Runner;
+	repo?: string; worktree?: string; run?: Runner; writeRoots?: string[];
 }): LowPrivPlan {
 	const { plan, config, role } = input;
 	const run = input.run ?? realRunner;
@@ -239,15 +241,23 @@ export function planLowPrivSpawn(input: {
 	// Protocol output and private Pi state are explicit exceptions. Never create an empty
 	// report payload: its existence is the parent's success signal.
 	const writable = [join(taskDir, "scratch"), join(taskDir, "qa"), paths.sessions, paths.tmp, paths.npmCache];
-	return { plan, role, worker, cwd, taskDir, paths, worktree, target, tooling, parentAgent, readRoots, writable, stdioShim, bridgeExe: config.bridgeExe };
+	const extraWritable = [...new Map((input.writeRoots ?? []).map(path => [resolve(path).toLowerCase(), resolve(path)])).values()];
+	return { plan, role, worker, cwd, taskDir, paths, worktree, target, tooling, parentAgent, readRoots, writable, extraWritable, stdioShim, bridgeExe: config.bridgeExe };
 }
 
 /** 落盘并启动：建可写目录、写 env/lease、起 bridge；失败时回收本次 launchDir。 */
 export function materializeLowPrivSpawn(low: LowPrivPlan): LowPrivPrepared {
-	const { plan, worker, cwd, taskDir, paths, worktree, target, writable, stdioShim, bridgeExe } = low;
+	const { plan, worker, cwd, taskDir, paths, worktree, target, writable, extraWritable, stdioShim, bridgeExe } = low;
 	for (const dir of writable) {
 		mkdirSync(dir, { recursive: true });
 		verifyWritableTree(dir);
+	}
+	// 显式写根可能很大：只检查根本身，递归授权由 /subagent-setup 做；
+	// 否则每次派发都遍历整棵树，正好违背这次“运行流畅”的目标。
+	for (const dir of extraWritable) {
+		mkdirSync(dir, { recursive: true });
+		const stat = lstatSync(dir);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new LowPrivUnavailableError(`cannot lease a linked writable path: ${dir}`);
 	}
 	if (worktree) verifyWritableTree(worktree);
 	// A separate, parent-owned directory for the bootstrap and its journal. No write
@@ -281,7 +291,7 @@ export function materializeLowPrivSpawn(low: LowPrivPlan): LowPrivPrepared {
 			...(worker && { GIT_CONFIG_KEY_1: "safe.directory", GIT_CONFIG_VALUE_1: target }),
 		};
 		writeFileSync(envFile, serializeBridgeEnv(env), { flag: "wx" });
-		writeFileSync(leaseFile, leaseManifest([], low.readRoots, [...writable, stateDir, ...(worktree ? [worktree] : [])]), { flag: "wx" });
+		writeFileSync(leaseFile, leaseManifest([], low.readRoots, [...writable, ...extraWritable, stateDir, ...(worktree ? [worktree] : [])]), { flag: "wx" });
 		writeFileSync(join(launchDir, "owner"), String(process.pid), { flag: "wx" });
 		const child = launchLowPrivChild({ bridgeExe, cwd, app: process.execPath, args: plan.args, envFile, leaseFile });
 		// Use the live bridge as the lease owner so recovery also works while the parent is still running.
@@ -298,7 +308,7 @@ export function materializeLowPrivSpawn(low: LowPrivPlan): LowPrivPrepared {
 /** 组合入口：判定 + 落盘启动。调用方通常只需要这一个函数。 */
 export function prepareLowPrivSpawn(input: {
 	plan: WorkerSpawnPlan; cwd: string; role: IsolationRole; config: LowPrivRuntimeConfig;
-	repo?: string; worktree?: string; run?: Runner;
+	repo?: string; worktree?: string; run?: Runner; writeRoots?: string[];
 }): LowPrivPrepared {
 	return materializeLowPrivSpawn(planLowPrivSpawn(input));
 }

@@ -1,0 +1,7 @@
+{
+  "_readme": "Copy next to subagent.json as subagent-lowpriv.json. ACL is enabled by subagent.json's acl field, not here.",
+  "user": "pi-reader",
+  "workerUser": "pi-worker",
+  "bridge": "native/lowpriv-bridge.exe",
+  "tooling": ""
+}

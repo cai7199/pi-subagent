@@ -15,6 +15,7 @@ import { checkDepsTree, depsDirOfCli, formatGuardLine, guardReport, releasesRoot
 import { releaseStaleLeases } from "./acl-lease.ts";
 import { lowPrivRoleFor, type IsolationRole } from "./isolation-capability.ts";
 import { isLowPrivFallback, lowPrivConfigFromEnv, prepareLowPrivSpawn, type LowPrivPrepared } from "./lowpriv-runtime.ts";
+import { readSubagentConfig } from "./config.ts";
 import { SUBAGENT_ENV_KEY } from "../lib/identity.ts";
 import { NET_ENV } from "./net-policy.ts";
 import { looksLikeReusedPid, processStartTimeMs } from "./state.ts";
@@ -46,7 +47,11 @@ export interface SpawnChildOptions {
 
 /** 一次 spawn 的 argv/env 计划：spawnChild 只构造一次，重试与守卫报告共用。 */
 function planFor(opts: SpawnChildOptions): WorkerSpawnPlan {
-	return buildWorkerSpawn({ args: [opts.cli, ...opts.args], env: opts.env ?? process.env });
+	return buildWorkerSpawn({
+		args: [opts.cli, ...opts.args],
+		env: opts.env ?? process.env,
+		writeRoots: readSubagentConfig().writeRoots,
+	});
 }
 
 /** 依赖树变化提示：每个 spawnChild 算一次（重试共用），首次只写快照不报。 */
@@ -87,10 +92,14 @@ export function decideLaunch(input: LaunchDecisionInput): LaunchDecision {
 	}
 	const fallbackIsolation = role === "worker" ? "command-guard" as const : "text-only" as const;
 	if (input.retryReason) return { kind: "fallback", role, isolation: fallbackIsolation, reason: input.retryReason };
-	const lowPriv = process.platform === "win32" ? lowPrivConfigFromEnv({ ...process.env, ...env }) : undefined;
-	if (!lowPriv) return { kind: "fallback", role, isolation: fallbackIsolation, reason: "Windows ACL isolation is unavailable or disabled" };
+	const config = readSubagentConfig();
+	if (!config.acl) return { kind: "fallback", role, isolation: fallbackIsolation, reason: "ACL isolation is disabled in subagent.json" };
+	if (process.platform !== "win32") return { kind: "fallback", role, isolation: fallbackIsolation, reason: "Windows ACL isolation is unavailable on this platform" };
 	try {
-		const prepared = prepareLowPrivSpawn({ plan, cwd, role, config: lowPriv, repo: input.repo, worktree: env.SUBAGENT_WORKTREE });
+		const prepared = prepareLowPrivSpawn({
+			plan, cwd, role, config: lowPrivConfigFromEnv({ ...process.env, ...env }), repo: input.repo,
+			worktree: env.SUBAGENT_WORKTREE, writeRoots: config.writeRoots,
+		});
 		return { kind: "acl", role, isolation: role === "worker" ? "os-write" : "os-readonly", prepared };
 	} catch (error) {
 		if (!isLowPrivFallback(error)) throw error;
@@ -592,6 +601,8 @@ export interface WorkerSpawnInput {
 	depsDir?: string;
 	/** 反推安装根的 execPath；缺省 process.execPath */
 	execPath?: string;
+	/** 额外可写目录（来自 subagent.json）；已包含子树的绝对路径。 */
+	writeRoots?: string[];
 }
 
 /**
@@ -698,6 +709,9 @@ export function buildWorkerSpawn(input: WorkerSpawnInput): WorkerSpawnPlan {
 			agentStateDirOf(env),
 			// pi-lens 的状态目录：不给写就等于让它在 worker 里半瘫，且可能主动 exit=7（见 lensHomeDir）
 			lensHomeDir(env) ?? "",
+			// 用户在 subagent.json 里显式放开的目录（含子树）。只进进程级白名单；
+			// sandbox 的 tool_call 写根仍由 worktree/taskDir 决定。
+			...(input.writeRoots ?? []),
 			// ACP decompress 自动落盘 0.1.216 起改 os.tmpdir()（acp-decompress-<id>-<uuid>.txt），已由上面 TEMP/TMP 覆盖；
 			// 旧的 ~/.cache/pi/acp-decompress 已无写方（acp-session-cleanup 同时退休），2026-11-28 移除白名单
 		]),

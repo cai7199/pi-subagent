@@ -32,6 +32,8 @@
     "extensions/subagent",
     "extensions/lib",
     "agents",
+    "subagent.example.json",
+    "subagent-lowpriv.example.json",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
