@@ -3,7 +3,7 @@ import { spawnSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve } from "node:path";
 
 import type { FsKind, Runner } from "./deps-guard.ts";
 import { classifyVolumeFs, probeVolumeFsCached } from "./deps-guard.ts";
@@ -62,6 +62,25 @@ export function seedLowPrivAgentConfig(parentAgentDir: string | undefined, child
 			/* 单个配置复制失败不阻断；子进程会给出缺 provider 的明确错误 */
 		}
 	}
+}
+
+/** Existing package.json files on the way to the root. Node reads them while
+ * resolving the main module; AppContainer must be able to read each one. */
+export function ancestorPackageJsonFiles(start: string): string[] {
+	const files: string[] = [];
+	let dir = resolve(start);
+	for (;;) {
+		const candidate = join(dir, "package.json");
+		try {
+			if (statSync(candidate).isFile()) files.push(candidate);
+		} catch {
+			/* absent or unreadable here; Node sees the same ENOENT/EACCES */
+		}
+		const parent = dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return files;
 }
 
 /** 从 `-e/--skill` argv 里挑出父 agentDir 下的扩展/技能路径，授予低权只读。 */
@@ -226,7 +245,8 @@ export function planLowPrivSpawn(input: {
 	const argPaths = readonlyArgPaths(plan.args, parentAgent);
 	const extensionRoot = fileURLToPath(new URL("../", import.meta.url));
 	const stdioShim = fileURLToPath(new URL("./native/appcontainer-stdio.cjs", import.meta.url));
-	const readers = new Set([target, resolve(tooling), taskDir, extensionRoot, ...argPaths.trees, ...argPaths.files]);
+	const readers = new Set([target, resolve(tooling), taskDir, extensionRoot, ...argPaths.trees, ...argPaths.files,
+		...ancestorPackageJsonFiles(parentAgent), ...ancestorPackageJsonFiles(cwd)]);
 	for (let i = 0; i < plan.args.length - 1; i++) {
 		if (!["-e", "--extension", "--skill"].includes(plan.args[i])) continue;
 		const entry = plan.args[i + 1];
@@ -235,7 +255,7 @@ export function planLowPrivSpawn(input: {
 	// AppContainer resolves a granted file by its full path. Changing an ancestor
 	// DACL can make Windows propagate ACL metadata through an entire installation.
 	const distinct = [...new Map([...readers].map(path => [resolve(path).toLowerCase(), resolve(path)])).values()];
-	const readRoots = distinct.filter(path => !distinct.some(other =>
+	const readRoots = distinct.filter(path => basename(path).toLowerCase() === "package.json" || !distinct.some(other =>
 		path !== other && isUnder(other, path) && statSync(other).isDirectory()));
 
 	// Protocol output and private Pi state are explicit exceptions. Never create an empty
