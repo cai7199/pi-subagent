@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { depsDirOfCli, resolveDepsDir } from "./deps-guard.ts";
 import { LOWPRIV_BRIDGE_VERSION, lowPrivConfigFile, lowPrivConfigFromEnv, type LowPrivRuntimeConfig } from "./lowpriv-config.ts";
-import { enableSubagentAcl, readSubagentConfig } from "./config.ts";
+import { disableSubagentAcl, enableSubagentAcl, readSubagentConfig } from "./config.ts";
 
 export type SetupStatus = "off" | "ready" | "setup-required" | "misconfigured";
 
@@ -87,7 +87,19 @@ export async function inspectLowPrivSetupAsync(env = process.env): Promise<Setup
 	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined);
 }
 
-export const SETUP_READY_NOTICE = "低权隔离已启动，/subagent-setup 可以关闭";
+export const SETUP_READY_NOTICE = "低权隔离已启动，/subagent-setup 可关闭";
+
+export function disableLowPrivSetup(): { ok: boolean; line: string } {
+	if (!readSubagentConfig().acl) return { ok: true, line: "低权隔离已经是关闭状态" };
+	return disableSubagentAcl()
+		? { ok: true, line: "低权隔离已关闭" }
+		: { ok: false, line: "关闭失败：subagent.json 解析失败" };
+}
+
+/** `/subagent-setup` 无参数时按当前开关决定动作。 */
+export function setupActionFor(acl: boolean): "off" | "install" {
+	return acl ? "off" : "install";
+}
 
 export function formatSetupStatus(report: SetupReport): string {
 	switch (report.status) {

@@ -22,7 +22,8 @@ import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktre
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
 import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
-import { SETUP_READY_NOTICE, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
+import { SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, setupActionFor, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
+import { readSubagentConfig } from "./config.ts";
 import { customTypeOf, formatElapsedMs, formatTokens, Injector, stateLabel } from "./inject.ts";
 import {
 	NUDGE_PROMPT,
@@ -1406,8 +1407,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	};
 
 	const setupCommand = {
-		description: "一键配置低权隔离（一次 UAC）",
-		handler: async (_args: string, ctx: ExtensionContext) => {
+		description: "一键切换低权隔离（开→关，关→配置并开）",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			const mode = args.trim().toLowerCase();
+			const action = mode === "off" ? "off" : mode === "on" ? "install" : setupActionFor(readSubagentConfig().acl);
+			if (action === "off") {
+				const off = disableLowPrivSetup();
+				notify(ctx.ui, off.line, "warning");
+				return;
+			}
 			const line = await runSetupAction("install", ctx);
 			notify(ctx.ui, line, line === "低权隔离已启用" ? "info" : "warning");
 		},

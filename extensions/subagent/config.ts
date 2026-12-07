@@ -193,6 +193,23 @@ export function enableSubagentAcl(): string | undefined {
 	return target;
 }
 
+/** `/subagent-setup off`：只把 `acl` 关掉，保留名册和写根配置。 */
+export function disableSubagentAcl(): string | undefined {
+	const target = configFileForWrite(SUBAGENT_CONFIG_BASENAME);
+	if (!existsSync(target)) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(target, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const data = parsed as Record<string, unknown>;
+		if (data.acl === false) return target;
+		data.acl = false;
+		writeFileSync(target, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		return target;
+	} catch {
+		return undefined;
+	}
+}
+
 /** 测试/诊断用：不读进程配置，直接解析一份 JSON 文本。 */
 export function parseSubagentConfig(text: string, base = process.cwd()): SubagentConfig {
 	const normalized = normalizeSubagentFile(readJsonText(text));
