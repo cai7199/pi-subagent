@@ -29,10 +29,12 @@ try {
     if ($LASTEXITCODE) { throw 'Unable to compile the AppContainer bridge' }
     $packageSid = (& $staged --setup-profile | Out-String).Trim()
     if ($LASTEXITCODE -or $packageSid -notmatch '^S-1-15-2-(\d+-){6}\d+$') { throw 'Unable to register the application profile' }
-    $runtimeRoots = @($Tooling, $Extensions) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+    $runtimeRoots = @(@($Tooling, $Extensions) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
     if ($runtimeRoots) {
-        & $staged --setup-runtime @runtimeRoots
-        if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
+        foreach ($root in $runtimeRoots) {
+            & $staged --setup-runtime $root
+            if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
+        }
     }
     # 读全开：授用户目录与固定盘根的只读+穿越，写仍只走 WriteRoots。
     # 盘根 ACL 需要管理员；普通用户目录的 ACE 也放进同一个提权脚本，减少 UAC 次数。
@@ -51,9 +53,15 @@ try {
             }
             $lines += 'if ($ok -eq 0) { exit 1 }'
             [IO.File]::WriteAllLines($grantScript, $lines, (New-Object System.Text.UTF8Encoding($false)))
-            $grant = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
-                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $grantScript)
-            if ($grant.ExitCode) { throw 'Unable to grant read access to user files and drive roots' }
+            $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if ($isAdmin) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $grantScript
+                if ($LASTEXITCODE) { throw 'Unable to grant read access to user files and drive roots' }
+            } else {
+                $grant = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
+                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $grantScript)
+                if ($grant.ExitCode) { throw 'Unable to grant read access to user files and drive roots' }
+            }
         } finally {
             if ([IO.File]::Exists($grantScript)) { [IO.File]::Delete($grantScript) }
         }
