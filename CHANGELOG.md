@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.7 — 2026-12-07
+
+### Fixed
+
+- AppContainer launches now fail fast in session 0 (SSH and service hosts) instead of waiting 90 seconds: the native bridge returns `0xC0000142` before creating the profile, so the parent falls back to `text-only` for readers or `command-guard` for workers with the existing notice. Interactive desktops keep ACL isolation.
+- Low-privilege home paths now derive from the current user profile instead of a hardcoded `C:\Users`; explicit `SUBAGENT_LOWPRIV_HOME`, `SUBAGENT_LOWPRIV_WORKER_HOME`, or `subagent-lowpriv.json` still win.
+
+### Changed
+
+- The extension entry point is split into `context`, `status-ops`, `finalize`, `merge-op`, `drop-op`, `resume-ops`, `watch-ops`, `recover`, and `dispatch` modules. Tool descriptions, resume/interrupt semantics, and the report contract are unchanged.
+
 ## 0.1.6 — 2026-12-05
 
 ### Fixed

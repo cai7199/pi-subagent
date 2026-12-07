@@ -13,12 +13,13 @@
  *   "enabled": true,
  *   "user": "pi-reader",
  *   "credTarget": "pi-reader",
- *   "home": "C:\\Users\\pi-reader",
+ *   "home": "D:\\profiles\\pi-reader",
  *   "bridge": "C:\\...\\native\\lowpriv-bridge.exe",
  *   "tooling": "C:\\pi-rp\\tooling"
  * }
  */
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { agentDir } from "../lib/agent-dir.ts";
@@ -108,10 +109,13 @@ export function lowPrivConfigFromEnv(
 
 	const user = stringField(env.SUBAGENT_LOWPRIV_USER) ?? fromFile.user ?? "pi-reader";
 	if (!user) return undefined;
-	const home = stringField(env.SUBAGENT_LOWPRIV_HOME) ?? fromFile.home ?? join("C:\\Users", user);
+	// 低权用户的 profile 根从当前用户的 profile 推导（Windows 装在 D:、profile 改到别处时 C:\Users 是错的）；
+	// 显式配置的 SUBAGENT_LOWPRIV_HOME / lowpriv.json 仍然优先。
+	const profileRoot = dirname(resolve(stringField(env.USERPROFILE) ?? homedir()));
+	const home = stringField(env.SUBAGENT_LOWPRIV_HOME) ?? fromFile.home ?? join(profileRoot, user);
 	const workerUser = stringField(env.SUBAGENT_LOWPRIV_WORKER_USER) ?? fromFile.workerUser ?? "pi-worker";
 	const workerHome =
-		stringField(env.SUBAGENT_LOWPRIV_WORKER_HOME) ?? fromFile.workerHome ?? join("C:\\Users", workerUser);
+		stringField(env.SUBAGENT_LOWPRIV_WORKER_HOME) ?? fromFile.workerHome ?? join(profileRoot, workerUser);
 	const bridgeExe =
 		stringField(env.SUBAGENT_LOWPRIV_BRIDGE) ??
 		fromFile.bridge ??
