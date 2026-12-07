@@ -736,7 +736,7 @@ const READONLY_SCRIPTBLOCK_CMDLETS = new Set([
  * 有参数风险的同时在 READONLY_ARG_RULES 挂校验器。 */
 const READONLY_COMMANDS = new Set([
 	// 搜索 / 版本控制
-	"git", "rg", "findstr", "find", "where.exe",
+	"git", "rg", "findstr", "find", "where.exe", "grep", "jq", "head", "tail", "wc", "uniq", "cut", "tr",
 	// 文件与路径读取
 	"get-childitem", "get-content", "select-string", "get-location", "get-item", "test-path", "resolve-path", "convert-path",
 	"get-command", "get-help",
@@ -757,6 +757,11 @@ const READONLY_COMMANDS = new Set([
 	"get-computerinfo", "get-volume", "get-disk", "get-partition", "get-netadapter", "get-netipaddress",
 	"get-nettcpconnection", "get-netroute", "get-dnsclientserveraddress", "get-localuser", "get-localgroup",
 	"get-localgroupmember", "get-winevent", "get-eventlog",
+	"get-ciminstance", "get-wmiobject", "get-cimclass", "get-counter", "get-psreadlineoption", "get-psreadlinekeyhandler",
+	"get-experimentalfeature", "get-error", "get-verb", "get-job", "get-event", "get-eventsubscriber", "get-pscallstack",
+	"get-runspace", "get-psbreakpoint", "get-tracesource", "get-typedata", "get-formatdata", "get-pshostprocessinfo",
+	"get-package", "get-appxpackage", "get-netfirewallrule", "get-dnsclientcache", "get-smbshare", "get-printer",
+	"import-clixml", "import-powershelldatafile",
 	// 运行时只读子集（参数由 ARG_RULES 收紧）
 	"node", "npm", "tsc",
 ]);
