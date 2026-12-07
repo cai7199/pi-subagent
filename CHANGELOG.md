@@ -5,6 +5,7 @@
 ### Fixed
 
 - Subagent children that load `billion-context` no longer exit at startup under the Node permission model: the child's bili sessions directory now points into the task directory instead of `%USERPROFILE%\.local\share`, which is outside `--allow-fs-write`. The failure surfaced as `child process exited (exit=1)` with `ERR_ACCESS_DENIED` on `billion-context\sessions\index.db`.
+- AppContainer setup now grants read-only access to the user profile and fixed drive roots, so Node can resolve an ancestor `package.json` in user directories; writes remain limited to `writeRoots`. The temporary ancestor `package.json` allowlist was removed.
 
 ### Changed
 

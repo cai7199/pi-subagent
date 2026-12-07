@@ -1,4 +1,4 @@
-/** AppContainer setup runs as the invoking user. Windows requests elevation only for the package's loopback rule. */
+/** AppContainer setup runs as the invoking user. Windows asks for elevation for drive-root read grants and the package's loopback rule. */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

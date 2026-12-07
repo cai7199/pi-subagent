@@ -29,10 +29,34 @@ try {
     if ($LASTEXITCODE) { throw 'Unable to compile the AppContainer bridge' }
     $packageSid = (& $staged --setup-profile | Out-String).Trim()
     if ($LASTEXITCODE -or $packageSid -notmatch '^S-1-15-2-(\d+-){6}\d+$') { throw 'Unable to register the application profile' }
-    $readRoots = @($Tooling, $Extensions) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
-    if ($readRoots) {
-        & $staged --setup-runtime @readRoots
+    $runtimeRoots = @($Tooling, $Extensions) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+    if ($runtimeRoots) {
+        & $staged --setup-runtime @runtimeRoots
         if ($LASTEXITCODE) { throw 'Unable to provision read access to Pi runtime files' }
+    }
+    # 读全开：授用户目录与固定盘根的只读+穿越，写仍只走 WriteRoots。
+    # 盘根 ACL 需要管理员；普通用户目录的 ACE 也放进同一个提权脚本，减少 UAC 次数。
+    $readAll = @($env:USERPROFILE)
+    $readAll += @([System.IO.DriveInfo]::GetDrives() |
+        Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady } |
+        ForEach-Object { $_.RootDirectory.FullName })
+    $readAll = @($readAll | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
+    if ($readAll.Count -gt 0) {
+        $grantScript = Join-Path $env:TEMP ('pi-subagent-read-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            $lines = @('$ErrorActionPreference="Continue"', '$ok = 0')
+            foreach ($root in $readAll) {
+                $lines += ("& icacls '" + $root + "' /grant '*" + $packageSid + ":(OI)(CI)RX'")
+                $lines += 'if ($LASTEXITCODE) { Write-Warning "read grant failed: ' + $root + '" } else { $ok++ }'
+            }
+            $lines += 'if ($ok -eq 0) { exit 1 }'
+            [IO.File]::WriteAllLines($grantScript, $lines, (New-Object System.Text.UTF8Encoding($false)))
+            $grant = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $grantScript)
+            if ($grant.ExitCode) { throw 'Unable to grant read access to user files and drive roots' }
+        } finally {
+            if ([IO.File]::Exists($grantScript)) { [IO.File]::Delete($grantScript) }
+        }
     }
     if ($WriteRoots) {
         foreach ($root in $WriteRoots) {
