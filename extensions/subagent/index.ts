@@ -22,7 +22,7 @@ import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktre
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
 import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
-import { formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
+import { SETUP_READY_NOTICE, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
 import { customTypeOf, formatElapsedMs, formatTokens, Injector, stateLabel } from "./inject.ts";
 import {
 	NUDGE_PROMPT,
@@ -1557,7 +1557,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		// 只做便宜检查（不 spawn bridge 验凭据）；凭据缺失由 /subagent-setup 的完整检查兜底。
 		if (ctx.hasUI) {
 			const isolation = inspectLowPrivSetup(process.env, { probeCredentials: false });
-			if (isolation.status !== "ready") notify(ctx.ui, formatSetupStatus(isolation), "warning");
+			notify(ctx.ui, isolation.status === "ready" ? SETUP_READY_NOTICE : formatSetupStatus(isolation), "warning");
 		}
 		// P3 清扫 + 结束态回收 + 跨会话巡检 + prune 分类：会话开启时一次性批量完成——
 		// 本会话「已合并 + worktree 已回收 + 非故意保留」分支删除；结束态任务回收（done：清 sessions/ 与 tmp/；

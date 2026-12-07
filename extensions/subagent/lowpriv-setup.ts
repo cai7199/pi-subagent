@@ -87,6 +87,8 @@ export async function inspectLowPrivSetupAsync(env = process.env): Promise<Setup
 	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined);
 }
 
+export const SETUP_READY_NOTICE = "低权隔离已启动，/subagent-setup 可以关闭";
+
 export function formatSetupStatus(report: SetupReport): string {
 	switch (report.status) {
 		case "ready":
