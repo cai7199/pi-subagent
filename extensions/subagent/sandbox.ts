@@ -71,7 +71,7 @@ const PIP_PATTERN = /(?:^|[\s;&|(`])pip3?\s+install\b/i;
 /**
  * npx / `npm exec` 的取舍：不全拦——npx 是一次性调本地已装二进制的合法常用法（`npx tsc --noEmit`、`npx eslint .`）；
  * 只拦「下载并执行远端包」的形态：前置标志带 `-y|--yes`（免确认直接装）或 `-p|--package`（指名包下载），
- * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读表 READONLY_RULES 里，
+ * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读命令表 READONLY_COMMANDS 里，
  * 只读形态（explorer）由 :389 白名单天然拦死，这里只收紧 worker 写模式。
  */
 /** `npx -y pkg` / `npx --yes pkg` / `npm exec -y x`：-y/--yes 不带参，后面任意 token 都是远端包名 */
@@ -126,7 +126,7 @@ const RELEASE_BLOCKERS: RegExp[] = [RELEASE_MUTATION, COREPACK_MUTATION];
  * 2) `iex` / `invoke-expression`（含管道喂入）；
  * 3) `Start-Process` 带执行类标志：-File/-Path 直接执行文件；-ArgumentList/-Arguments 携带参数执行
  *    （如 `Start-Process choco -ArgumentList 'install','foo'`——install 动词隔着 -ArgumentList，安装否决表够不到它）。
- * 不动 READONLY_RULES：iwr/curl/Start-* 本就不在只读表里，explorer 侧由 :389 白名单天然拦死。
+ * 不动只读命令表：iwr/curl/Start-* 本就不在只读表里，explorer 侧由 :389 白名单天然拦死。
  */
 const DOWNLOAD_EXEC_PATTERN =
 	/\b(?:iwr|invoke-webrequest|curl|wget|certutil)\b[^;&|]*\b(?:https?:|\/\/)[^;&|]*[;&|]|\|?\s*(?:iex|invoke-expression)\b|\bstart-process\b[^;&|]*\s-(?:file|path|argumentlist|arguments)/i;
@@ -611,12 +611,6 @@ export function checkCommand(
 	return { ok: true };
 }
 
-/** 首 token 规则表（小写）：命令名 → 参数校验器。不在表里一律拒绝——包括
- * pwsh/powershell/cmd/bash/python 等 shell 解释器（防嵌套绕过）。默认命令用 allowAnyArgs，
- * 需要收紧参数的命令（git/node/npm/tsc）挂自己的校验器；查一次表即可完成分发。 */
-type ReadonlyRule = (tokens: string[]) => boolean;
-const allowAnyArgs: ReadonlyRule = () => true;
-
 /** 去首尾引号：PowerShell 会把 `"--pre"` 当字面参数传给原生命令，查标志前先剥掉引号。 */
 const unquoteReadonlyToken = (token: string): string => token.replace(/^['"]+|['"]+$/g, "");
 
@@ -683,6 +677,14 @@ function readonlyGetCommandAllowed(tokens: string[]): boolean {
 	return !tokens.slice(1).some((t) => /^-[mf][a-z]*(?:[:=]|$)/i.test(unquoteReadonlyToken(t)));
 }
 
+function readonlyGetHelpAllowed(tokens: string[]): boolean {
+	// `-Online` 会拉起浏览器/外部程序；`-ShowWindow` 会开 GUI 窗口。
+	return !tokens.slice(1).some((t) => {
+		const x = unquoteReadonlyToken(t).toLowerCase();
+		return x === "-online" || x.startsWith("-online:") || x === "-showwindow" || x.startsWith("-showwindow:");
+	});
+}
+
 function readonlyNodeAllowed(tokens: string[]): boolean {
 	// 仅 `--version`/`-v`：`-e`/`-p`/`--eval`/`--print` 与任何脚本路径都拒
 	const args = tokens.slice(1);
@@ -700,32 +702,79 @@ function readonlyTscAllowed(tokens: string[]): boolean {
 	return tokens.length === 2 && tokens[1] === "--version";
 }
 
-const READONLY_RULES = new Map<string, ReadonlyRule>([
+/** 三层只读表：
+ *   1. READONLY_COMMANDS：允许的规范命令名（分类注释，纯读命令只进这一层）；
+ *   2. READONLY_ARG_RULES：需要收紧参数的命令 → 参数校验器（git/rg/node/npm/tsc/get-*）；
+ *   3. READONLY_ALIASES：常见只读别名 → 规范名（`gci`/`cat`/`sl`…），查表前先归一。
+ * 纯读命令不需要参数校验器；有外部执行/写盘开关的命令必须挂 ARG_RULES。
+ */
+type ReadonlyRule = (tokens: string[]) => boolean;
+
+/** 第 2 层：需要参数校验的命令。没挂在这里的命令走默认“任意参数”，
+ * 但只允许 READONLY_COMMANDS 里列出的命令。 */
+const READONLY_ARG_RULES = new Map<string, ReadonlyRule>([
 	["git", readonlyGitAllowed],
 	["rg", readonlyRgAllowed],
-	["ls", allowAnyArgs], ["dir", allowAnyArgs], ["get-childitem", allowAnyArgs], ["get-content", allowAnyArgs], ["select-string", allowAnyArgs], ["findstr", allowAnyArgs],
-	["get-location", allowAnyArgs], ["get-item", allowAnyArgs], ["test-path", allowAnyArgs], ["resolve-path", allowAnyArgs], ["get-command", readonlyGetCommandAllowed],
-	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
-	["cd", allowAnyArgs], ["set-location", allowAnyArgs], ["sl", allowAnyArgs], ["push-location", allowAnyArgs], ["pop-location", allowAnyArgs],
-	// 只读管道尾段 cmdlet（task-14 缺口：`Get-ChildItem … | Select-Object -First 30` 实测被拒）。
-	// 注意：`-Property @{e={…}}`、`-GroupBy {…}` 这类参数是 PowerShell 会真实求值的脚本块，
-	// 参数面本身不保证只读；安全由 hasUnquotedEvalChar（普通命令参数位的括号/花括号一律拒）
-	// 与 readonlyGroupAllowed（段首子表达式只放行属性/索引）兜住，这里只收普通参数是字符串/数值/开关的用法。
-	["select-object", allowAnyArgs], ["sort-object", allowAnyArgs], ["format-table", allowAnyArgs], ["format-list", allowAnyArgs], ["measure-object", allowAnyArgs], ["out-string", allowAnyArgs], ["out-null", allowAnyArgs], ["get-member", allowAnyArgs], ["convertto-json", allowAnyArgs], ["convertfrom-json", allowAnyArgs],
-	// 边界：Where-Object / ForEach-Object 绝不能加进这张表——它们的 { … } 脚本块会被 PowerShell
-	// 真实求值，块内可调用 Remove-Item / Set-Content 等写命令，加白等于给只读闸开洞（逐段判定
-	// 只看每段首 token，块内内容不可见，故按首 token 一律拒）。别名（where = Where-Object）与
-	// 全称一样会执行脚本块，一律不进表——小写别名曾漏网，实测 `Get-ChildItem | where { Remove-Item … }`
-	// 被放行，已删
+	["get-command", readonlyGetCommandAllowed],
+	["get-help", readonlyGetHelpAllowed],
 	["node", readonlyNodeAllowed], ["npm", readonlyNpmAllowed], ["tsc", readonlyTscAllowed],
 ]);
 
-/** 这五个 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
+/** 这些 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
  * 可能把 scriptblock 传进去，只读模式一律拒；裸词/引号字符串放行。实测 `Sort-Object -Property $sb`、
  * `Select-Object -Property $sb`、`Measure-Object -Property $sb`、`Format-Table/List -GroupBy $sb`
  * 都会执行 `$sb` 里的脚本块，而 hasUnquotedEvalChar 只看括号/花括号，挡不住变量。 */
 const READONLY_SCRIPTBLOCK_CMDLETS = new Set([
-	"select-object", "sort-object", "measure-object", "format-table", "format-list",
+	"select-object", "sort-object", "group-object", "compare-object", "join-string", "measure-object", "format-table", "format-list",
+]);
+
+/** 第 1 层：规范命令白名单。按用途分组，新增只读命令只改这里；
+ * 有参数风险的同时在 READONLY_ARG_RULES 挂校验器。 */
+const READONLY_COMMANDS = new Set([
+	// 搜索 / 版本控制
+	"git", "rg", "findstr", "find", "where.exe",
+	// 文件与路径读取
+	"get-childitem", "get-content", "select-string", "get-location", "get-item", "test-path", "resolve-path", "convert-path",
+	"get-command", "get-help",
+	// 位置（只改子进程自己的 cwd，不落盘）
+	"set-location", "push-location", "pop-location",
+	// 管道 / 对象 / 格式化 / 序列化
+	"select-object", "sort-object", "group-object", "compare-object", "join-string", "get-unique",
+	"format-table", "format-list", "measure-object", "out-string", "out-null", "out-host", "out-default", "get-member",
+	"convertto-json", "convertfrom-json", "convertto-csv", "convertfrom-csv", "convertto-html", "convertto-xml",
+	"convertfrom-string", "convertfrom-stringdata", "import-csv", "select-xml", "test-json", "get-filehash", "format-hex",
+	// 纯输出（只写管道/控制台；Out-File/Set-Content/Tee-Object 不在表里）
+	"write-output", "write-host", "write-verbose", "write-warning", "write-debug", "write-information", "write-progress",
+	"clear-host", "start-sleep",
+	// 纯查询：进程/服务/日期/历史/别名/变量/模块/属性/ACL/签名/剪贴板/系统信息/磁盘/网络/账号
+	"get-process", "get-service", "get-date", "get-random", "get-history", "get-alias", "get-variable", "get-host",
+	"get-culture", "get-uiculture", "get-timezone", "get-executionpolicy", "get-psdrive", "get-psprovider", "get-module",
+	"get-itemproperty", "get-itempropertyvalue", "get-acl", "get-authenticodesignature", "get-clipboard", "get-uptime",
+	"get-computerinfo", "get-volume", "get-disk", "get-partition", "get-netadapter", "get-netipaddress",
+	"get-nettcpconnection", "get-netroute", "get-dnsclientserveraddress", "get-localuser", "get-localgroup",
+	"get-localgroupmember", "get-winevent", "get-eventlog",
+	// 运行时只读子集（参数由 ARG_RULES 收紧）
+	"node", "npm", "tsc",
+]);
+
+/** 第 3 层：只读别名 → 规范名。别名由 PowerShell 解析，查表前先归一，
+ * 这样 `gci` 不会绕过 get-childitem，`help -Online` 也不会绕过 get-help。 */
+const READONLY_ALIASES = new Map<string, string>([
+	["gci", "get-childitem"], ["ls", "get-childitem"], ["dir", "get-childitem"],
+	["gc", "get-content"], ["cat", "get-content"], ["type", "get-content"],
+	["sls", "select-string"],
+	["select", "select-object"], ["sort", "sort-object"], ["group", "group-object"], ["compare", "compare-object"], ["diff", "compare-object"],
+	["ft", "format-table"], ["fl", "format-list"], ["measure", "measure-object"],
+	["gm", "get-member"], ["gl", "get-location"], ["pwd", "get-location"],
+	["gi", "get-item"], ["gp", "get-itemproperty"], ["gcm", "get-command"],
+	["tp", "test-path"], ["rvpa", "resolve-path"], ["cvpa", "convert-path"],
+	["pushd", "push-location"], ["popd", "pop-location"],
+	["sl", "set-location"], ["cd", "set-location"], ["chdir", "set-location"],
+	["echo", "write-output"], ["write", "write-output"],
+	["history", "get-history"], ["h", "get-history"],
+	["help", "get-help"], ["man", "get-help"],
+	["ps", "get-process"], ["gps", "get-process"], ["gsv", "get-service"],
+	["sleep", "start-sleep"], ["gv", "get-variable"], ["gal", "get-alias"], ["date", "get-date"],
 ]);
 
 /** git 全局选项：子命令校验前先剥离。`-C <path>` 吃掉后一路径参数（`git -C E:\repo log` 这类仓外查询的写法，
@@ -874,9 +923,9 @@ function readonlySegmentAllowed(segment: string): boolean {
 	// 普通命令：先取首 token 查表；不在表里直接拒，连 split/filter 都不做。
 	// 剥首 token 的引导引号：`'Get-Content' x` 按去掉引号后的名字判。
 	const firstSep = body.search(/\s/);
-	const exe = (firstSep === -1 ? body : body.slice(0, firstSep)).replace(/^['"]+/g, "").replace(/['"]+$/, "").toLowerCase();
-	const rule = READONLY_RULES.get(exe);
-	if (!rule) return false;
+	const rawExe = (firstSep === -1 ? body : body.slice(0, firstSep)).replace(/^['"]+/g, "").replace(/['"]+$/g, "").toLowerCase();
+	const exe = READONLY_ALIASES.get(rawExe) ?? rawExe;
+	if (!READONLY_COMMANDS.has(exe)) return false;
 	// 参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）。
 	if (hasUnquotedEvalChar(body)) return false;
 	const tokens = splitReadonlyArgs(body);
@@ -889,7 +938,8 @@ function readonlySegmentAllowed(segment: string): boolean {
 			if (/[$@]|scriptblock/i.test(token)) return false;
 		}
 	}
-	return rule(tokens);
+	const rule = READONLY_ARG_RULES.get(exe);
+	return rule ? rule(tokens) : true;
 }
 
 /** 引号感知切段：`|` / `;` / `&&` / 单个 `&` / 换行 在引号外且括号深度 0 时切段；
