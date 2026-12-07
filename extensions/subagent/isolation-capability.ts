@@ -84,18 +84,10 @@ export interface IsolationDecision {
 	role: IsolationRole;
 	checks: IsolationCheck[];
 	reasons: string[];
-	/** 由调用方在真正落地时交给 icacls；这里只生成规格。 */
-	aclDeny: string;
 }
 
 /** 与 vm-win11 实测一致：不能用泛型 (W,D)，否则会连读一起拒。 */
 export const ACL_DENY_RIGHTS = ["WD", "AD", "DE", "DC", "WDAC", "WO"] as const;
-
-export function formatAclDeny(user: string): string {
-	const name = user.trim();
-	if (!name) throw new Error("ACL deny 需要非空用户");
-	return `${name}:(OI)(CI)(${ACL_DENY_RIGHTS.join(",")})`;
-}
 
 function check(
 	checks: IsolationCheck[],
@@ -104,10 +96,6 @@ function check(
 	detail: string,
 ): void {
 	checks.push({ name, ok, detail });
-}
-
-function aclUser(role: IsolationRole): string {
-	return role === "worker" ? "pi-worker" : "pi-reader";
 }
 
 function isAclVolume(fs: FsKind): boolean {
@@ -197,7 +185,6 @@ export function decideIsolation(
 		role,
 		checks,
 		reasons,
-		aclDeny: formatAclDeny(aclUser(role)),
 	};
 }
 
@@ -205,5 +192,5 @@ export function decideIsolation(
 export function formatIsolationReport(decision: IsolationDecision): string {
 	const failed = decision.checks.filter((c) => !c.ok).map((c) => c.name);
 	const status = failed.length === 0 ? "checks=ok" : `checks=fail(${failed.join(",")})`;
-	return `mode=${decision.mode} role=${decision.role} acl=${decision.aclDeny} ${status}`;
+	return `mode=${decision.mode} role=${decision.role} ${status}`;
 }

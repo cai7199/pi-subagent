@@ -1,5 +1,5 @@
 /**
- * P1 reviewer OS 级 ACL 层（NTFS，低权 pi-reader）：精确规格构造 + icacls 经注入 Runner 执行/回收。
+ * P1 reviewer OS 级 ACL 层（NTFS，task capability）：精确规格构造 + icacls 经注入 Runner 执行/回收。
  *
  * P0 的 isolation-capability.ts 做模式门（不动）；本模块只做门后的 ACL 落地：
  * buildReviewerAclPlan 发 VM（vm-win11）验证过的 icacls 序列——保护根先 clean（清掉本 SID

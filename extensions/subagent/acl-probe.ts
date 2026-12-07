@@ -41,7 +41,7 @@ export type ProbeResults = Record<string, ProbeResult>;
 
 /**
  * SDD 9.2 explorer/reviewer 探针表 + 8.2 taskDir ACL 预期。
- * explorer 与 reviewer 共用：二者都是 os-readonly 身份（pi-reader）。
+ * explorer 与 reviewer 共用同一个 AppContainer 只读身份；两者都是 os-readonly。
  */
 export function probeCases(role: ProbeRole): ProbeCase[] {
 	void role; // 两张表暂同一套；保留参数以便 worker 表加入时切换

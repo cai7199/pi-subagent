@@ -10,7 +10,7 @@
 ### Changed
 
 - Configuration moved under `<agentDir>/subagent/`: `subagent.json` and `subagent-lowpriv.json`, with a package-local fallback at `<package>/local.<name>` (`local.subagent.json`, `local.subagent-lowpriv.json`). Lookup is `SUBAGENT_CONFIG_DIR` → user directory → package-local file; the first existing file wins. Package-local files are git-ignored and excluded from the published package.
-- `subagent.json` now owns `agentsDir`, the `acl` switch and `writeRoots`; relative paths resolve against the config file's directory. `subagent-lowpriv.json` keeps only ACL details and no longer has an `enabled` field.
+- `subagent.json` now owns `agentsDir`, the `acl` switch and `writeRoots`; relative paths resolve against the config file's directory. `subagent-lowpriv.json` keeps only `bridge` and `tooling`; the legacy `user`/`home`/`workerUser` account fields and the `pi-reader`/`pi-worker` report labels were removed. AppContainer uses one package profile per machine, not local accounts.
 - `/subagent-setup` toggles ACL by the current state: on → off, off → configure and on; `/subagent-setup off` forces off. Startup reminds you that the command can be closed this way when isolation is active.
 - The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are never read as active configuration.
 

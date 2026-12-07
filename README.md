@@ -117,7 +117,7 @@ The first existing file wins; fields are not merged across locations. Published 
 
 `writeRoots` are process-level write roots for the child; each entry includes its subtree. They are resolved against the config file's directory. This does not widen the model's tool-call write boundary: agent tools still write only inside the task worktree.
 
-`subagent-lowpriv.json` only carries ACL details (`user`, `home`, `workerUser`, `bridge`, `tooling`, ...). ACL is enabled by `subagent.json`'s `acl` field, not by this file. The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are not read automatically.
+`subagent-lowpriv.json` only carries ACL details (`bridge`, `tooling`). ACL is enabled by `subagent.json`'s `acl` field, not by this file. The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are not read automatically.
 ## Skills
 
 Pi already knows which skills the current profile can load. The parent reads the `<available_skills>` table from its system prompt and maps each declared bare name to that skill's absolute `SKILL.md` path. The child is started with `--no-skills` and receives only the resolved paths via `--skill`.

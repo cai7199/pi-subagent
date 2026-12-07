@@ -8,9 +8,6 @@ import { spawn, type ChildProcess, type SpawnOptionsWithoutStdio } from "node:ch
 export interface LowPrivSpawnInput {
 	/** Compiled Windows AppContainer bridge. */
 	bridgeExe: string;
-	/** Accepted for compatibility with older configuration callers. */
-	user?: string;
-	credTarget?: string;
 	/** 子进程工作目录 */
 	cwd: string;
 	/** bridge 之后要启动的程序 */
