@@ -660,6 +660,19 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 	}
 }
 
+function readonlyRgAllowed(tokens: string[]): boolean {
+	// `-z` / `--search-zip` 会让 ripgrep 调外部解压器（gzip/xz/zstd 等）；
+	// 短选项可能簇写（-rz、-nz），按簇检测。`--` 之后的 token 是路径/模式，不再当选项。
+	let endOfOptions = false;
+	for (const t of tokens.slice(1)) {
+		const x = unquoteReadonlyToken(t);
+		if (x === "--") { endOfOptions = true; continue; }
+		if (endOfOptions) continue;
+		if (x === "--search-zip" || x.startsWith("--search-zip=") || /^-[a-zA-Z]*z[a-zA-Z]*$/.test(x)) return false;
+	}
+	return true;
+}
+
 function readonlyGetCommandAllowed(tokens: string[]): boolean {
 	// `Get-Command -Module` / `-FullyQualifiedModule` 会加载模块（模块代码会执行）；
 	// PowerShell 允许唯一前缀缩写（`-Mo`、`-F`），所以按前缀拒，而不是只认全名。
@@ -685,7 +698,7 @@ function readonlyTscAllowed(tokens: string[]): boolean {
 
 const READONLY_RULES = new Map<string, ReadonlyRule>([
 	["git", readonlyGitAllowed],
-	["rg", allowAnyArgs],
+	["rg", readonlyRgAllowed],
 	["ls", allowAnyArgs], ["dir", allowAnyArgs], ["get-childitem", allowAnyArgs], ["get-content", allowAnyArgs], ["select-string", allowAnyArgs], ["findstr", allowAnyArgs],
 	["get-location", allowAnyArgs], ["get-item", allowAnyArgs], ["test-path", allowAnyArgs], ["resolve-path", allowAnyArgs], ["get-command", readonlyGetCommandAllowed],
 	// 位置 cmdlet（含 cd / sl 别名）：只读模式不做工作目录持久化，只改子进程自己的位置，不写盘，安全
@@ -759,7 +772,8 @@ function gitTagArgAllowed(third: string): boolean {
 }
 
 function gitRemoteArgAllowed(third: string): boolean {
-	return third === "" || third === "-v" || third === "--verbose" || third === "show" || third === "get-url";
+	// `remote show` 会连远端并可能触发 credential helper；只保留纯本地读。
+	return third === "" || third === "-v" || third === "--verbose" || third === "get-url";
 }
 /**
  * branch / tag 上「改 ref」的长标志：删、移、拷、强改、改上游。
