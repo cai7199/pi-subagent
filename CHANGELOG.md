@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.9 — 2026-12-09
+
+### Fixed
+
+- Worker scratch and temp files now stay inside the task directory: the child `TEMP`/`TMP`/`TMPDIR` point at `<task>/tmp`, and the sandbox write allowlist includes it, so tools that write to the system temp no longer hit `ERR_ACCESS_DENIED`.
+- Writable-tree preflight now treats links by target: symlinks and hardlinks that stay inside the worktree are allowed; links that escape it (or broken symlinks) fail the task with a clear error instead of silently falling back to `text-only`/`command-guard`. Linked `writeRoots` also fail closed.
+
+### Changed
+
+- Synced the packaged `extensions/subagent` with the local source, including `contract.ts` prompt text and the sandbox changes; the package copy now matches the source byte-for-byte.
+- Removed the unused P1 ACL modules (`os-acl.ts`, `acl-probe.ts`, `acl-sid.ts`) and `ACL_DENY_RIGHTS`; the AppContainer bridge remains the only ACL implementation.
+
 ## 0.1.8 — 2026-12-08
 
 ### Fixed

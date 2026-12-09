@@ -3,7 +3,7 @@ import { spawnSync, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { dirname, join, parse, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 import type { FsKind, Runner } from "./deps-guard.ts";
 import { classifyVolumeFs, probeVolumeFsCached } from "./deps-guard.ts";
@@ -143,15 +143,34 @@ function isUnder(root: string, child: string): boolean {
 }
 
 /** Refuse a redirected write root or pre-existing files shared with another directory.
- * Windows may propagate an inheritable DACL to existing descendants when granting it. */
-function verifyWritableTree(path: string): void {
+ * Windows may propagate an inheritable DACL to existing descendants when granting it.
+ * Links that stay inside `root` are harmless; escaping or unreadable links fail closed
+ * instead of downgrading the task to the weaker fallback. */
+export function verifyWritableTree(path: string, root = path): void {
 	const stat = lstatSync(path);
-	if (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))) {
-		throw new LowPrivUnavailableError(`cannot lease a linked writable path: ${path}`);
+	if (stat.isSymbolicLink()) {
+		let target: string;
+		try { target = realpathSync.native(path); } catch { throw new Error(`linked writable path is unreadable: ${path}`); }
+		if (!isUnder(root, target)) throw new Error(`linked writable path escapes the writable root: ${path} -> ${target}`);
+		return;
 	}
-	if (stat.isDirectory()) {
-		for (const name of readdirSync(path)) verifyWritableTree(join(path, name));
+	if (!stat.isDirectory()) {
+		if (!stat.isFile()) throw new Error(`cannot lease a non-regular writable path: ${path}`);
+		if (stat.nlink !== 1) {
+			const result = spawnSync("fsutil", ["hardlink", "list", path], { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+			if (result.error || result.status !== 0) {
+				throw new Error(`cannot inspect hardlinks for writable path: ${path}: ${(result.stderr || result.error?.message || `fsutil exit ${result.status}`).trim()}`);
+			}
+			const names = (result.stdout ?? "").split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0 && isAbsolute(line));
+			if (names.length === 0) throw new Error(`cannot inspect hardlinks for writable path: ${path}: no paths reported`);
+			for (const name of names) {
+				const full = /^[A-Za-z]:/.test(name) ? name : resolve(parse(path).root, name);
+				if (!isUnder(root, full)) throw new Error(`linked writable path escapes the writable root: ${path} -> ${full}`);
+			}
+		}
+		return;
 	}
+	for (const name of readdirSync(path)) verifyWritableTree(join(path, name), root);
 }
 
 /** Only pre-launch ACL unavailability may fall back to the command guard. */
@@ -250,16 +269,16 @@ export function materializeLowPrivSpawn(low: LowPrivPlan): LowPrivPrepared {
 	const { plan, worker, cwd, taskDir, paths, worktree, target, writable, extraWritable, stdioShim, bridgeExe } = low;
 	for (const dir of writable) {
 		mkdirSync(dir, { recursive: true });
-		verifyWritableTree(dir);
+		verifyWritableTree(dir, dir);
 	}
 	// 显式写根可能很大：只检查根本身，递归授权由 /subagent-setup 做；
 	// 否则每次派发都遍历整棵树，正好违背这次“运行流畅”的目标。
 	for (const dir of extraWritable) {
 		mkdirSync(dir, { recursive: true });
 		const stat = lstatSync(dir);
-		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new LowPrivUnavailableError(`cannot lease a linked writable path: ${dir}`);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`cannot lease a linked writable root: ${dir}`);
 	}
-	if (worktree) verifyWritableTree(worktree);
+	if (worktree) verifyWritableTree(worktree, worktree);
 	// A separate, parent-owned directory for the bootstrap and its journal. No write
 	// grant is made to it or to taskDir, including meta, owner, policy and Git state.
 	sweepTaskLeases(taskDir, bridgeExe);

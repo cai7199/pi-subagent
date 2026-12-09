@@ -670,6 +670,15 @@ export function buildWorkerSpawn(input: WorkerSpawnInput, spawnOpts: { nodePermi
 	const worktree = (input.worktree ?? env.SUBAGENT_WORKTREE) || undefined;
 	const guard = String(input.guard ?? env.SUBAGENT_DEPS_GUARD ?? "on").trim().toLowerCase();
 	const nodePermission = spawnOpts.nodePermission ?? true;
+	// worker 的 $env:TEMP 固定到 taskDir/tmp：prompt 让 scratch 落在 task dir，文本闸按这个目录放行。
+	// ACL 档 lowpriv-runtime 会覆盖成同一值；这里补的是回退档（text-only / command-guard），否则
+	// $env:TEMP 还指用户临时目录，沙箱会按“越界”拒掉——与 prompt / ACL 的 M 授权三套口径不一致。
+	if (taskDir && env.SUBAGENT_SHELL === "write") {
+		const tmp = join(taskDir, "tmp");
+		env.TEMP = tmp;
+		env.TMP = tmp;
+		env.TMPDIR = tmp;
+	}
 	// npm 的默认缓存是 ~/.npm/_cacache，不在子代理的写白名单里——不指定就 ERR_ACCESS_DENIED
 	// （`npm view` 直接失败，worker 只能自己清 NODE_OPTIONS 绕）。
 	// 指到 taskDir 下：权限面不扩大，缓存随任务目录一起清掉。

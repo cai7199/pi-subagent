@@ -86,9 +86,6 @@ export interface IsolationDecision {
 	reasons: string[];
 }
 
-/** 与 vm-win11 实测一致：不能用泛型 (W,D)，否则会连读一起拒。 */
-export const ACL_DENY_RIGHTS = ["WD", "AD", "DE", "DC", "WDAC", "WO"] as const;
-
 function check(
 	checks: IsolationCheck[],
 	name: string,

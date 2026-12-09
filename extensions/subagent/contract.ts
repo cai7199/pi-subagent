@@ -89,12 +89,12 @@ const STATUS = Type.Union([Type.Literal("done"), Type.Literal("blocked")], {
 
 const BRIEF_FIELD_HINTS = {
 	context:
-		'One bullet per fact: the module, files or system boundary this task touches, the constraints, the assumptions, and the approaches already tried and ruled out. Not a summary of the request — the background a reader cannot infer. e.g. "Only Windows is supported; the Unix branch was deleted in 4.2" or "Hooking the child session directly was tried and broke revive".',
-	goal: "One deliverable and its acceptance check: what must be true before this agent reports. A worker names the focused command or observable proof (e.g. the focused test passing); an explorer names the question that must be answered — and what counts as answered; a reviewer names the change and the failure that would block it.",
+		'One bullet per fact: the module or files this task touches, the constraints, the assumptions, and approaches already tried and ruled out. Not a summary of the request — what the reader cannot infer. e.g. "Only Windows is supported; the Unix branch was deleted in 4.2".',
+	goal: "One deliverable and its acceptance check: what must be true before this agent reports. worker: the focused command or observable proof; explorer: the question and what counts as answered; reviewer: the failure that would block it.",
 	downstream:
-		"How the caller consumes the output: its interface and the follow-up checks the caller owns. Keep these separate from the agent-owned acceptance in goal; baseline and full-suite checks belong here. For an explorer, name the decision it will settle.",
+		"How the caller consumes the output: its interface and the checks the caller owns (baseline, full suite). Keep them out of goal's acceptance; for an explorer, the decision it settles.",
 	scope:
-		"One bullet each: what is in scope, and what is explicitly out. Name what is out — files, directories, topics, approaches — because a blind agent with no exclusion sprawls over everything nearby.",
+		"One bullet each: in scope, and out (files, directories, topics, approaches). Name what is out — a blind agent with no exclusion sprawls.",
 } as const;
 
 // 每条 hint 只写一份：属性级 description 就够，内层 string 再贴一遗等于同一段话选两次价格（schema 每轮都在上下文里
@@ -112,15 +112,14 @@ export const taskBriefSchema = Type.Object(
 				// 曾经写成 1，代价是派发方想显式声明「这次没锚点」时被整轮拒收，
 				// 而报错只说 "expected at least 1 items"，不教它该省略——一次白跑的派发。
 				minItems: 0,
-				description:
-					"file:line anchors — each is a file path, optionally with a :line or :line-line suffix; each one saves an exploration round.",
+				description: "file:line anchors (file, file:line or file:line-line) — each saves an exploration round.",
 			}),
 		),
 		paths: Type.Optional(
 			Type.Array(Type.String(), {
 				minItems: 0,
 				description:
-					"Writing tasks only (workers): repo-root-relative files or directory prefixes (ending in /) this task may change — no globs; omit for unscoped work; an explorer's range belongs in scope.",
+					"Workers only: repo-root-relative files or directory prefixes (ending in /) this task may change — no globs; omit for unscoped work; an explorer's range goes in scope.",
 			}),
 		),
 	},
@@ -831,13 +830,15 @@ export function subagentToolDescription(rosterText: string, issueText: string): 
 
 export function subagentPromptGuidelines(maxRunning: number): string[] {
 	return [
-		"You are the orchestrator: done = verified. No progress check-in — keep going; stop only for ambiguity, an irreversible step, or the review gate. Delegate what needs its own context or runs in parallel.",
-		"On a user message, whenever it arrives: answer what it asks and do what it says, then act — one line on your reading only when the ask is unclear; no approval wait.",
+		"You are the orchestrator: no progress check-in — keep going; stop only for ambiguity, an irreversible step, or the review gate. Delegate what needs its own context or runs in parallel.",
+		"On a user message, whenever it arrives: answer what it asks and do what it says, then act — one line on your reading only when the ask is unclear; no approval wait for reversible steps.",
 		// 扫全表不靠常驻规矩推：命中词表时 `<skill-hint>` 已经点名并给了路径，没命中才调 `search_skills`。
 		// 常驻那一行只说「别手搓」，不点到“清单”二字——否则它每轮都在招唤一次全表分析。
 		"Prefer a matching tool or skill over doing a step by hand: check the declared tools before reinventing the step.",
 		"Code ships with its tests; docs only when the brief asks; unrelated edits get their own task; one acceptance command per task.",
-		"A brief is frozen at dispatch — inline any interface it needs; declared paths must exist and be tracked (`git ls-files`).",
+		// 「tracked (`git ls-files`)」旧说法与实现对不上：checkBriefPaths 只查 brief.start 是否存在，不看 paths、不判 tracked；
+		// worktree.ts 反而用 `git ls-files --others --exclude-standard` 把未跟踪文件带回来。改成它真正想说的效果（写盘边界 + merge 默认范围）。
+		"A brief is frozen at dispatch — inline any interface; `paths` is the worker's write boundary and merge's default scope.",
 		"Dispatch from a clean checkout — uncommitted tracked edits seed the worker's tree.",
 		`At most ${maxRunning} run at once; extra tasks queue and start automatically — dispatch independent tasks together in one message, do not serialise; same files or shared state one at a time after fixing the interface.`,
 		"Never re-search what an explorer is finding; a result is done only after you checked its diff or file:line evidence.",
@@ -1006,6 +1007,17 @@ export const SANDBOX_GIT_WRITE_REASON =
 
 export const SANDBOX_DOWNLOAD_EXEC_REASON =
 	"sandbox: download-then-execute is not allowed (iwr/curl/wget/certutil with a URL, iex/invoke-expression, Start-Process). ask_parent instead.";
+
+/** 环境变量改写：闸门看的是父侧传下来的 env（NODE_OPTIONS 里的 permission 参数、TEMP/APPDATA/USERPROFILE
+ * 指向的允许根与 Pi 状态目录）。清空或改指其中任何一个，闸门判定的路径与子进程实际落盘的位置就不再是同一套。
+ * 实测 `$env:NODE_OPTIONS=''` 后 `node evil.js` 能写 root 外——这条规则不是“更严”，是补上一个已复现的洞。 */
+export const SANDBOX_ENV_REWRITE_REASON =
+	"sandbox: rewriting or clearing a sandbox environment variable (NODE_OPTIONS/PATH/PATHEXT/COMSPEC/TEMP/TMP/APPDATA/LOCALAPPDATA/USERPROFILE/HOME/GIT_*/SUBAGENT_*/PI_*) is refused — the gate and the child would disagree on which paths are in bounds. Work with the environment as given.";
+
+/** git 执行键：这些配置/开关让 git 在扫路径的同时启动外部程序（fsmonitor 的守护进程、pager、
+ * diff.external/textconv、-O）。它们跑在 worktree 之外，路径闸看不见。 */
+export const SANDBOX_GIT_EXEC_REASON =
+	`sandbox: a git option that starts an external program (core.fsmonitor/core.pager/core.editor/core.sshCommand/core.hooksPath, diff.external/textconv, --ext-diff, -O, --output) is refused. Use plain read-only git, or ask_parent so ${SANDBOX_DELEGATE_TARGET} runs it.`;
 
 /**
  * 只读 shell 闸门：静态白名单、不依赖 env、不读文件。

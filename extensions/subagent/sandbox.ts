@@ -31,6 +31,8 @@ import { toolPath } from "../lib/tool-path.ts";
 import { resolveDepsDir } from "./deps-guard.ts";
 import {
 	SANDBOX_DOWNLOAD_EXEC_REASON,
+	SANDBOX_ENV_REWRITE_REASON,
+	SANDBOX_GIT_EXEC_REASON,
 	SANDBOX_GIT_DIR_REASON,
 	SANDBOX_GIT_WRITE_REASON,
 	SANDBOX_INSTALL_REASON,
@@ -161,6 +163,42 @@ const INTEROP_PROGRAMS = new Set([
 	"python3",
 	"pythonw",
 	"py",
+	// 其余脚本宿主同理（gate-probe 实测全穿）。构建/测试工具（tsc/go/cargo/npm）不在此列：
+	// worker 的日常活就得跑它们，代价记在 docs/subagent-sandbox-boundary.md 的残余面里。
+	"cscript",
+	"wscript",
+	"ruby",
+	"perl",
+	"php",
+	"lua",
+	"luajit",
+	"rscript",
+	"julia",
+	"deno",
+	"bun",
+	"uv",
+	"dotnet",
+	"java",
+	"javaw",
+	// 服务型/系统级代理：它们不改文件，而是把活交给 Windows 服务或注册表（gate-probe 实测全穿）。
+	// ACL 档下这些操作被 AppContainer 在内核层拒掉，回退档里只能靠这张表。
+	"schtasks",
+	"reg",
+	"regedit",
+	"sc",
+	"net",
+	"net1",
+	"wmic",
+	"msiexec",
+	"dism",
+	"pnputil",
+	"bcdedit",
+	"netsh",
+	"forfiles",
+	"installutil",
+	"regasm",
+	"regsvcs",
+	"wusa",
 ]);
 
 /** 启动器：它们本身不读盘，但能把任意程序拉起来——命中后要往后再看一个 token */
@@ -185,7 +223,9 @@ export function interopProgram(command: string): string | undefined {
 		const head = programName(tokens[i] as string);
 		if (INTEROP_PROGRAMS.has(head)) return head;
 		if (!LAUNCHER_TOKENS.has(head)) continue;
-		// 启动器：往后找第一个非标志 token，当它就是要被启动的程序
+		// 启动器：往后找第一个非标志 token，当它就是要被启动的程序。
+		// 不管目标在不在 interop 名单，**启动器 + 任意原生程序**都是同样的逃逸：
+		// `Start-Process calc` 拉起的 calc 走的是 Windows shell，不在 Node permission model 里。
 		for (let j = i + 1; j < tokens.length; j++) {
 			const token = tokens[j] as string;
 			if (/^-{1,2}[A-Za-z]/.test(token)) continue;
@@ -193,7 +233,8 @@ export function interopProgram(command: string): string | undefined {
 			const inner = token.replace(/^["']|["']$/g, "");
 			const first = inner.match(/\S+/)?.[0] ?? inner;
 			const name = programName(first);
-			return INTEROP_PROGRAMS.has(name) ? name : undefined;
+			if (name === "") continue;
+			return name;
 		}
 	}
 	return undefined;
@@ -229,8 +270,14 @@ function realOrAncestor(target: string): string {
 }
 
 export function allowedRoots(env: NodeJS.ProcessEnv = process.env): Roots {
-	const stateRoot = env.SUBAGENT_SHELL === "write" ? undefined : env.SUBAGENT_TASK_DIR;
-	const raw = [env.SUBAGENT_WORKTREE, stateRoot].filter((v): v is string => v !== undefined && v.length > 0);
+	const taskDir = env.SUBAGENT_TASK_DIR;
+	// worker 的写闸 = worktree + taskDir/tmp（$env:TEMP 的落点，rpc.ts 在 spawn 前把它指到这里）。
+	// taskDir 根与 scratch 仍不给模型写：meta.json / deadline.txt / report.json 归父侧，
+	// scratch 只给子侧 report 工具写 payload（父侧 settled 时无条件转正，模型能碰就等于能伪造交付）。
+	const stateRoots = taskDir
+		? (env.SUBAGENT_SHELL === "write" ? [join(taskDir, "tmp")] : [taskDir])
+		: [];
+	const raw = [env.SUBAGENT_WORKTREE, ...stateRoots].filter((v): v is string => v !== undefined && v.length > 0);
 	const list = raw.map((root) => pathKey(realOrAncestor(root)));
 	return { list, display: raw };
 }
@@ -464,10 +511,13 @@ const PATH_LIKE =
  * 回填 `$d` / `${d}`——覆盖 `$d='…'; Set-Content "$d\x"` 这类拼接。
  */
 function expandShellVars(command: string, env: NodeJS.ProcessEnv): string {
-	let out = command.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, name: string) => {
-		const value = env[name] ?? env[name.toUpperCase()];
-		return value === undefined ? whole : value;
-	});
+	let out = command
+		.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (whole, braced: string, bare: string) => {
+			const name = braced ?? bare;
+			return env[name] ?? env[name.toUpperCase()] ?? whole;
+		})
+		// PowerShell 自动变量 $HOME：不进 env 查找，但同样指向用户目录（写盘落地位置完全真实）
+		.replace(/\$HOME\b/gi, () => env.HOME ?? env.USERPROFILE ?? "$HOME");
 	const assigned = new Map<string, string>();
 	for (const m of out.matchAll(/(?:^|[\s;])\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(["'])([^"']*)\2/g)) {
 		if (m[1] && !assigned.has(m[1])) assigned.set(m[1], m[3] ?? "");
@@ -498,7 +548,7 @@ function runtimeProtectedKeys(env: NodeJS.ProcessEnv = process.env): string[] {
  */
 function relativePathCandidates(command: string, env: NodeJS.ProcessEnv): string[] {
 	const out: string[] = [];
-	for (const raw of expandShellVars(command, env).split(/\s+/)) {
+	for (const raw of stripWindowsSwitches(expandAll(command, env)).split(/\s+/)) {
 		const token = raw.replace(/^["'`(\[]+/, "").replace(/["'`)\]},;]+$/, "");
 		if (!token || token.startsWith("-")) continue;
 		// 绝对形由 commandPaths 负责；这里只管会落到 cwd 上的写法
@@ -510,10 +560,127 @@ function relativePathCandidates(command: string, env: NodeJS.ProcessEnv): string
 	return out;
 }
 
+/** `%NAME%` 展开（cmd 风格）：只展环境里确实存在的变量；不存在的保持原样（cmd 也保持原样）。
+ * 实测漏网：`Set-Content "%TEMP%\x.txt"` 在闸门里看不出 `%TEMP%`，路径候选为空，写盘直接落到根外。 */
+function expandPercentVars(command: string, env: NodeJS.ProcessEnv): string {
+	return command.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (whole, name: string) => {
+		const value = env[name] ?? env[name.toUpperCase()];
+		return value === undefined ? whole : value;
+	});
+}
+
+/** `$env:X` / `${env:X}` / `%X%` 一次展完（各闸门共用同一套口径） */
+function expandAll(command: string, env: NodeJS.ProcessEnv): string {
+	return expandShellVars(expandPercentVars(command, env), env);
+}
+
+/**
+ * 沙箱自己靠的变量：NODE_OPTIONS（permission 参数由它传播）、PATH/PATHEXT/COMSPEC（命令解析）、
+ * TEMP/TMP/APPDATA/LOCALAPPDATA/USERPROFILE/HOME（允许根与 Pi 状态目录落点）、GIT_*（pager/外部 diff）。
+ * 子代理没有正当理由改写它们；改了就等于把闸门看到的世界和子进程实际看到的世界拆成两套。
+ */
+const GUARD_ENV = /^(?:NODE_OPTIONS|PATH|PATHEXT|COMSPEC|TEMP|TMP|APPDATA|LOCALAPPDATA|USERPROFILE|HOME|GIT_[A-Z_]+|SUBAGENT_[A-Z_]+|PI_[A-Z_]+)$/i;
+
+/** 命令里要改写/清除的变量名；undefined = 没有改写。与路径无关，所以不区分读写模式。 */
+function envRewriteTarget(command: string): string | undefined {
+	const patterns = [
+		/\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?\s*\+?=/g, // $env:X = …、${env:X} += …
+		/\[environment\]::setenvironmentvariable\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]/gi,
+		/(?:^|[\s;&|(`])set\s+([A-Za-z_][A-Za-z0-9_]*)=/gi, // cmd set X=
+		/(?:^|[\s;&|(`])setx(?:\.exe)?\s+([A-Za-z_][A-Za-z0-9_]*)/gi,
+		/(?:^|[\s;&|(`])unset\s+([A-Za-z_][A-Za-z0-9_]*)/gi,
+		/(?:^|[\s;&|(`])export\s+([A-Za-z_][A-Za-z0-9_]*)=/gi,
+		/(?:^|[;&]\s*)([A-Za-z_][A-Za-z0-9_]*)=/g, // 行首/语句首的 POSIX 赋值
+	];
+	for (const pattern of patterns) {
+		for (const match of command.matchAll(pattern)) {
+			const name = match[1];
+			if (name && GUARD_ENV.test(name)) return name;
+		}
+	}
+	return undefined;
+}
+
+/** git 里能启动外部程序的配置键（不区分大小写） */
+const GIT_EXEC_CONFIG = /^(?:core\.(?:fsmonitor|pager|editor|sshcommand|hookspath|askpass|gitproxy)|pager\.[\w.-]+|browser\.[\w.-]+|man\.[\w.-]+|diff\.(?:external|.*\.(?:textconv|command))|uploadpack\.packobjectshook|protocol\.ext\.allow|interactive\.difffilter|sequence\.editor|gpg\.|credential\.|alias\.)/i;
+/** 无害的 pager/编辑器值：`git -c core.pager=cat diff` 是合法写法，不该误杀 */
+const GIT_INERT_VALUE = /^(?:|cat|less|more|true|false|echo|:)$/i;
+/** 子命令位上的执行类开关；每次匹配一个 token */
+const GIT_EXEC_FLAG = /^(?:--ext-diff|--textconv|--upload-pack|--receive-pack|--exec|--open-files-in-pager(?:=.*)?|--output(?:=.*)?|--out(?:=.*)?|-O.*|-o.*)$/i;
+
+/** 这条命令里有没有让 git 起外部程序的配置/开关；返回命中的 token（undefined = 没有） */
+function gitExecOption(command: string): string | undefined {
+	for (const segment of command.split(/[;\n|]+|&&|\|\|/)) {
+		const tokens = segment.trim().split(/\s+/).filter(Boolean);
+		const at = tokens.findIndex((t) => programName(t) === "git");
+		if (at < 0) continue;
+		for (let i = at + 1; i < tokens.length; i++) {
+			const raw = (tokens[i] as string).replace(/^['"]+|['"]+$/g, "");
+			const eq = raw.indexOf("=");
+			const name = eq >= 0 ? raw.slice(0, eq) : raw;
+			// 全局 -c / --config-env k=v：键决定是不是执行类（值允许写在子命令后的位置也照样查）
+			if (name === "-c" || name === "--config-env") {
+				const assignment = eq >= 0 ? raw.slice(eq + 1) : tokens[i + 1];
+				if (eq < 0) i++;
+				const pair = (assignment ?? "").replace(/^['"]+|['"]+$/g, "");
+				const split = pair.indexOf("=");
+				const key = split >= 0 ? pair.slice(0, split) : pair;
+				const value = split >= 0 ? pair.slice(split + 1) : "";
+				if (GIT_EXEC_CONFIG.test(key) && !GIT_INERT_VALUE.test(value)) return pair;
+				continue;
+			}
+			// 子命令之后的开关也要查（`git diff --output=…`）；不按子命令截断
+			if (raw.startsWith("-") && GIT_EXEC_FLAG.test(raw)) return raw;
+		}
+	}
+	return undefined;
+}
+
+/** cmd 内置工具：它们的 `/x`、`//nologo` 是开关，不是 POSIX 绝对路径。
+ * 实测误拦：`xcopy /y`、`rd /s /q`、`cscript //nologo` 被当成越界路径。 */
+const WINDOWS_SWITCH_TOOLS = new Set([
+	"xcopy", "robocopy", "del", "erase", "rd", "rmdir", "md", "mkdir", "copy", "move", "ren", "rename",
+	"mklink", "attrib", "takeown", "icacls", "schtasks", "reg", "sc", "net", "net1", "dism", "pnputil",
+	"bcdedit", "netsh", "forfiles", "findstr", "where", "tasklist", "taskkill", "dir", "type", "more",
+	"cscript", "wscript", "msiexec", "wmic", "certutil", "bitsadmin", "choice",
+]);
+
+/** 把 Windows 工具段里的开关 token 抹掉（只影响路径候选的提取，不改原命令） */
+function stripWindowsSwitches(command: string): string {
+	const parts = command.split(/([;\n|]+|&&|\|\|)/);
+	return parts
+		.map((part) => {
+			if (/^(?:[;\n|]+|&&|\|\|)$/.test(part)) return part;
+			const tokens = part.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+			const head = programName(tokens[0] ?? "");
+			if (!WINDOWS_SWITCH_TOOLS.has(head)) return part;
+			return tokens.filter((t) => !/^\/{1,2}[A-Za-z][A-Za-z0-9:.,_-]*$/.test(t)).join(" ");
+		})
+		.join("");
+}
+
+/** 纯读命令的段首（只读命令读任意路径是合法的：reviewer 本来就要读根外文件） */
+const READ_HEADS = new Set([
+	"get-content", "cat", "type", "gc", "get-item", "gi", "get-childitem", "gci", "ls", "dir",
+	"find", "findstr", "select-string", "sls", "head", "tail", "more", "less", "wc", "jq",
+]);
+
+/** 每条命令段的段首都是读动词（管道链也算），且没有写意图时，路径按读模式判 */
+function headReadProgram(command: string): boolean {
+	for (const segment of command.split(/[;\n|]+|&&|\|\|/)) {
+		const tokens = segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+		let i = 0;
+		while (i < tokens.length && (tokens[i] === "&" || tokens[i] === "}")) i++;
+		const head = programName(tokens[i] ?? "");
+		if (head === "" || !READ_HEADS.has(head)) return false;
+	}
+	return command.trim().length > 0;
+}
+
 /** B1 路径候选：现有 commandPaths（token 形）∪ 原文与展开后命令串里的路径形片段 */
 function pathCandidates(command: string, env: NodeJS.ProcessEnv): string[] {
-	const out = new Set<string>(commandPaths(command, env));
-	for (const source of [command, expandShellVars(command, env)]) {
+	const out = new Set<string>(commandPaths(stripWindowsSwitches(expandAll(command, env)), env));
+	for (const source of [stripWindowsSwitches(command), stripWindowsSwitches(expandAll(command, env))]) {
 		for (const m of source.matchAll(PATH_LIKE)) out.add(m[0]);
 	}
 	return [...out];
@@ -544,6 +711,9 @@ export function checkCommand(
 			reason: SANDBOX_RELEASE_MUTATION_REASON,
 		};
 	}
+	// 环境变量改写：闸门与子进程必须看到同一套 env（NODE_OPTIONS 里的 permission 参数、TEMP/APPDATA 指向的允许根）
+	const rewrite = envRewriteTarget(command);
+	if (rewrite !== undefined) return { ok: false, reason: SANDBOX_ENV_REWRITE_REASON };
 	// 章 C：interop 逃逸面——首 token 是要启动 interop 程序即拒，仅 worker 写模式
 	//（只读壳的首 token 白名单本就不收 wsl/cmd/powershell，explorer 侧不靠这条）
 	if (mode === "write") {
@@ -563,14 +733,19 @@ export function checkCommand(
 			reason: SANDBOX_GIT_WRITE_REASON,
 		};
 	}
+	// git 的执行类配置/开关：扫路径的同时会起外部进程（fsmonitor/pager/diff.external/-O），路径闸看不见。
+	// 放在写类子命令之后：`git -c alias.c=commit c` 应先按“git 写”拒，而不是变成“执行键”文案。
+	if (mode === "write") {
+		if (gitExecOption(command) !== undefined) return { ok: false, reason: SANDBOX_GIT_EXEC_REASON };
+	}
+	// 写意图：写盘类 cmdlet、重定向、tee/sed -i/node fs 写方法、命令位写动词
+	const writeIntent = headWriteVerb(command) || RUNTIME_WRITE_INTENT.test(command);
 	// 只有写盘类 cmdlet 与重定向才命中 node_modules 黑名单（写命令提 node_modules 一律拒）
-	const commandWrites = headWriteVerb(command) || WRITE_CMD.test(command) || REDIRECT.test(command);
-	if (commandWrites && NODE_MODULES_WRITE.test(command)) return { ok: false, reason: SANDBOX_NODE_MODULES_REASON };
+	if (writeIntent && NODE_MODULES_WRITE.test(command)) return { ok: false, reason: SANDBOX_NODE_MODULES_REASON };
 	// B1/B2：运行时安装树（releases/<版本>/、runtime/node_modules/ 与依赖树）只读。
 	// 写意图 + 受保护根路径命中 ⇒ 拒绝；只读命令（cat / Get-* / 读型 node -e）与 icacls 权限操作
 	//（/deny、/remove:d 等）不含写动词，天然豁免。安装黑名单已在上面先行否决。
 	const protectedKeys = runtimeProtectedKeys(env);
-	const writeIntent = headWriteVerb(command) || RUNTIME_WRITE_INTENT.test(command);
 	if (mode === "write" && writeIntent && protectedKeys.length > 0) {
 		for (const candidate of pathCandidates(command, env)) {
 			if (protectedKeys.some((key) => inside(candidate, key))) {
@@ -597,8 +772,11 @@ export function checkCommand(
 	//（`--out=E:\evil\x`）既不被 commandPaths 的分词器收（token 不是路径开头），也不含分隔符前的相对形，
 	// 只有全文 PATH_LIKE 扫描看得见。三者取并集去重；B2 豁免与旧行为不变。
 	const outOfBoundsCandidates = new Set<string>([...pathCandidates(command, env), ...relativePathCandidates(command, env)]);
+	// 纯读命令（段首全是读动词且无写意图）按读模式判：reviewer/worker 读根外文件是合法需求，
+	// 实测误拦：写壳里 `Get-Content D:\x.txt` 被当成越界写拒掉。
+	const pathMode: "read" | "write" = mode === "write" && !writeIntent && headReadProgram(command) ? "read" : mode;
 	for (const candidate of outOfBoundsCandidates) {
-		const result = checkPath(candidate, cwd, roots, mode);
+		const result = checkPath(candidate, cwd, roots, pathMode);
 		if (!result.ok) {
 			// B2 豁免：无写意图时，运行时安装树路径与 cmdlet 标志位（/deny、/remove:d）按读放行，不按越界拒
 			if (mode === "write" && !writeIntent && (protectedKeys.some((key) => inside(candidate, key)) || FLAG_LIKE.test(candidate))) continue;

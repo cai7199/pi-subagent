@@ -510,6 +510,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 			const paths = taskPaths(rt.dir);
 			ensureDir(paths.sessions);
+			// 回退档也要有 taskDir/tmp：rpc.ts 把 worker 的 TEMP/TMP 指到这里，文本闸按它放行。
+			ensureDir(paths.tmp);
 			const args = buildChildArgs({
 				spec,
 				modelArg,
