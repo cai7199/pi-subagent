@@ -1378,9 +1378,10 @@ const NAV_AST_LSP =
 	"AST/LSP need `pi_lens_activate_tools`; only for structure or caller tracing.";
 /** web 家族（web-search.json 的 deferred）与 MCP（mcp.json 的 codemode）都不声明，唯一入口是 codemode 脚本。
  * 只给正路：tool_search 已不装载，未声明的工具模型发不出来，再写一句「不可用」就是噪音。
- * 必须是 search 在前：settings 的 `codemode.inlineBudget` 是 0，沙箱描述里一个工具也不列，凭名字猜不到 MCP 工具。 */
+ * 1.9 起 codemode 段按命名空间列一行，描述固定不再带目录；inlineBudget=0 时没有任何工具声明，
+ * 但命名空间名仍可见，`api("mcp__<server>")` 可直接寻址；MCP 连接中时 api 会等，searchTools 不会。 */
 const navWeb = (mcp: string) =>
-	`Undeclared tools — web (\`mcp__pi_web_access__*\`) and MCP (${mcp}) — are reached from a \`codemode\` script: \`searchTools(query)\` lists them with their full \`mcp__<server>__<tool>\` names, \`describeTool(name)\` gives the signature, then \`tools.<name>(args)\`.`;
+	`Undeclared tools — web (\`mcp__pi_web_access__*\`) and MCP (${mcp}) — are reached from a \`codemode\` script: \`await api("mcp__<server>")\` lists its tools and waits while the server connects.`;
 
 export const BUILTIN_AGENT_SOURCES: Readonly<Record<string, string>> = {
 	worker: `---
@@ -1397,8 +1398,8 @@ extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guar
 # 技能走原生清单（--skill 渲染的 <available_skills>，含绝对路径）+ read。
 # write-guard / cc-safety-net 是 harness 层、无提示词的拦截，模型无需知道其用法
 # codemode 扩展（如 office-docx）**必须**同时在 tools: 里点名：--tools 决定「允不允许注册」
-# （agent-session.js:2979 在注册前就丢掉没点名的扩展工具），exposure=codemode 才决定「给不给
-# 模型看」（agent-session.js:3051 的 _isDeclarable 只认 direct/model-only）。只写 extensions: 等于
+# （宿主在注册前就丢掉没点名的扩展工具），exposure=codemode 才决定「给不给
+# 模型看」（_isDeclarable 只认 direct/model-only）。只写 extensions: 等于
 # 没装——扩展加载了，工具在注册前被白名单丢掉，codemode 脚本也调不到。
 skills: test-anti-patterns receiving-code-review office-docx ponytail writing chinese-documentation
 # context: none —— 不继承父会话注入的 AGENTS.md 之类，子代理只按 brief 干活

@@ -1,6 +1,6 @@
 {
   "name": "pi-subagent",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Async subagents for Pi: isolated workers, explorers and reviewers with background dispatch, worktrees and report contracts.",
   "keywords": [
     "pi-package",

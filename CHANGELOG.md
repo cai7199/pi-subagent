@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.10 — 2026-12-13
+
+### Fixed
+
+- The worker sandbox now also grants the billion-context state directory (`$XDG_STATE_HOME/billion-context`, default `~/.local/state/billion-context`), not just the data directory. The proxy's handshake registry (`instances/`), `bili.log` and port zone files live there; without write access the proxy started but could not register, and the launcher treated each healthy child as a stranger and spawned another one — observed six spawns on ports 18787–18790, each waiting 20–60 seconds before the task ran.
+- The reviewer prompt calls the web tools by their real codemode identifiers (`tools.mcp__pi_web_access__source_check`, `tools.mcp__pi_web_access__web_search`); the bare `web_search` it named before does not exist.
+
+### Changed
+
+- Worker and explorer guidance now reaches undeclared MCP tools with `await api("mcp__<server>")` instead of `searchTools()`/`describeTool()`. Since 1.9 `api()` is the primary lookup, and since 1.10 a search answers immediately while a server is still connecting, so it can miss tools that `api(namespace)` waits for.
+- Synced the packaged sources with the local checkout (`contract.ts`, `agents/reviewer.md`, `rpc.ts`, `extensions/lib/host.ts`); the host-API alignment comment now names 1.10.0.
+
 ## 0.1.9 — 2026-12-09
 
 ### Fixed
