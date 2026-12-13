@@ -123,7 +123,7 @@ Low-privilege isolation is Windows-only (AppContainer). On macOS and Linux the e
 
 ## Status line
 
-The extension renders its own one-line status (`◆ subagents · …`, `F2 open`) above the editor. When the local `todo` extension is loaded, the same text is composed into the right side of its title row instead, so the two do not take separate lines.
+The extension renders its own one-line status (`◆ subagents · …`, `F2 open`) above the editor. When the `todo` widget is mounted, the same text is composed into the right side of its last row instead, so the two do not take separate lines. The choice follows todo's live mount state: an empty todo list removes its widget and the standalone status comes back, so todo does not need to stay mounted just to host the summary; adding the first todo item switches the summary back to the shared row.
 
 ## Skills
 

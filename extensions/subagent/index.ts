@@ -105,7 +105,7 @@ import { createFinalize } from "./finalize.ts";
 import { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, formatElapsed, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
 export { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines } from "./task-utils.ts";
 import { WIDGET_KEY, renderWidget, rightText, type Paint } from "./widget.ts";
-import { hasStatusRowConsumer, setRightText } from "../lib/status-row.ts";
+import { bindStatusRowChange, hasStatusRowConsumer, setRightText } from "../lib/status-row.ts";
 import { NO_PAINT, renderAsking, renderRecovered, widgetRows, widgetSignature } from "./subagent-panel.ts";
 export { stoppedHeader } from "./subagent-panel.ts";
 import { changedFilesBetween, createWorktree, coversPath, detectWipedInBranch, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, mergeWorktree, reclaimFinishedTasks, reclaimWorktree, readSeedSize, selectPatchPaths, validateWorktreeGitPointer } from "./worktree.ts";
@@ -210,7 +210,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	let widgetPaint: Paint | undefined;
 	/** 右侧状态文本已推过（rows 非空时）；推空需幂等判断 */
 	let pushedRight = false;
-	/** 宿主里有没有我们的 todo 扩展（它把摘要拼进标题行右侧）；undefined = 尚未检测，按“有”处理保持现状 */
+	/** 上次刷新时 todo widget 是否正挂着；每次 refresh 重新探测，todo 中途挂/摘能跟着切换 */
 	let todoStatusRow: boolean | undefined;
 	/** 没有 todo 时本扩展自挂的 widget；有 todo 时始终 false（摘要走右侧文本） */
 	let selfWidgetMounted = false;
@@ -1167,13 +1167,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// ── 预检文案 ────────────────────────────────────────
 
 	/**
-	 * 显示端探测：todo 扩展在工厂里用 claimStatusRow 登记（见 lib/status-row.ts），这里只问注册表。
-	 * 有 todo → 摘要拼进它标题行右侧（现状）；没有（例如只装了发布包 pi-subagent）→ 本扩展自己挂一行，
-	 * 子代理状态不会因为缺一个可选扩展就整块消失。
-	 * 登记时带运行期存活 probe：/reload 后旧 todo 即使漏了解绑，也不会让这里误以为还有显示端。
+	 * 显示端探测（每次 refresh 都问一次）：todo 只在 widget 挂着时认领右侧文本。
+	 * 有 todo → 摘要拼进它末行右侧；todo 空表摘掉（或没装，如发布包用户）→ 本扩展自己挂一行。
+	 * probe 自带运行期存活判断：/reload 后旧 todo 即使漏了解绑，也不会让这里误以为还有显示端。
 	 */
-	function detectTodoStatusRow(): void {
-		todoStatusRow = hasStatusRowConsumer();
+	function todoConsumesStatusRow(): boolean {
+		return hasStatusRowConsumer();
 	}
 
 	/** 摘掉本扩展自挂的 widget；force 连宿主里可能残留的同名 key 一起清（session_start）。 */
@@ -1204,6 +1203,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		});
 		selfWidgetMounted = true;
 	}
+
+	// todo 挂载/摘除时立刻切换，不等下一次 tick（否则最多 1s 会出现两行）。
+	const releaseStatusRowChange = bindStatusRowChange(() => refreshWidget());
 
 	/**
 	 * 摘要的推/清。paint 在首次拿到 ui 时从 ui.theme 捕获；文本模式（print / ACP）下 setWidget 不存在、
@@ -1238,20 +1240,26 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			}
 		}
 
+		// 显示端可能中途变化（todo 建表挂载 / 全完成摘除），先探测再走签名闸门。
+		const consumer = todoConsumesStatusRow();
+		const modeChanged = consumer !== todoStatusRow;
+		todoStatusRow = consumer;
 		const signature = widgetSignature(rows);
-		// 有 todo：右上角状态行（现状）。
-		if (todoStatusRow !== false) {
-			if (!force && signature === lastSignature && pushedRight) return;
-			lastSignature = signature;
-			unmountSelfWidget();
+		if (!force && !modeChanged && signature === lastSignature) return;
+		lastSignature = signature;
+		if (consumer) {
+			// 有人接右侧文本：确保自挂 widget 已摘，再推当前摘要。
+			if (selfWidgetMounted) unmountSelfWidget();
 			setRightText(rightText(rows, widgetPaint ?? NO_PAINT));
 			pushedRight = true;
 			return;
 		}
-		// 没有 todo：本扩展自己挂一行；挂上后只需按签名变化 requestRender。
-		if (!force && signature === lastSignature) return;
-		lastSignature = signature;
+		// 没人接：本扩展自己挂一行；挂上后只需按签名变化 requestRender。
 		if (selfWidgetMounted) {
+			if (pushedRight) {
+				setRightText(undefined);
+				pushedRight = false;
+			}
 			selfWidgetRequestRender?.();
 			return;
 		}
@@ -1414,6 +1422,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	process.on("exit", onProcessExit);
 	pi.on("session_shutdown", () => {
 		process.off("exit", onProcessExit);
+		releaseStatusRowChange();
 		unmountSelfWidget();
 		// 本实例的任务级定时器不能等子进程退出回调再清：/reload 后旧实例若晚一步触发，
 		// 会拿旧 tasks 算出的忙碌级别发出去，把新实例刚公布的数目盖掉（last-write-wins）。
@@ -1718,8 +1727,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		}
 		// reload 会换掉整个运行时：新运行时的 widgetUi 还是空的，不在这里补一次，
 		// 之后所有 refreshWidget(undefined) 都在“没有 ui”上提前返回，widget 永远挂不回来。
-		// 先探测 todo 是否在场：有就沿用右侧状态行，没有就自己挂一行（发布包用户没有 todo）。
-		detectTodoStatusRow();
+		// 用 force 清一次上一任留下的右侧文本与自挂 key；具体走哪条路由 refreshWidget 动态探测。
 		refreshWidget(ctx.ui, true);
 	});
 

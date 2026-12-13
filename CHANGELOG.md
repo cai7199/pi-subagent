@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.12 — 2026-12-13
+
+### Fixed
+
+- An empty todo list no longer keeps a todo widget alive just to host the subagent summary. todo claims the right-side row only while its widget is mounted; when the list empties and the widget is removed, the subagent extension mounts its own line again.
+- The claim probe is tri-state: `true` = mounted, `false` = runtime alive but not displaying (empty list), `undefined` = runtime dead. Idle claims are kept and can come back when the widget remounts; previously the first probe while todo was unmounted removed the claim, so the shared row could not return without a reload.
+
+### Changed
+
+- subagent re-checks the claim on every refresh instead of caching it at `session_start`, and `lib/status-row.ts` now notifies mounted-state changes. Adding the first todo item mid-task switches the summary from the standalone line to the shared todo row immediately; after the list empties, the standalone line returns.
+
 ## 0.1.11 — 2026-12-13
 
 ### Fixed

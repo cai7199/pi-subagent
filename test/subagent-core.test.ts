@@ -18,7 +18,7 @@ import {
 } from "../extensions/subagent/agents.ts";
 import { validateTaskBrief } from "../extensions/subagent/contract.ts";
 import { formatSetupStatus, lowPrivSupported } from "../extensions/subagent/lowpriv-setup.ts";
-import { claimStatusRow, hasStatusRowConsumer } from "../extensions/lib/status-row.ts";
+import { bindStatusRowChange, claimStatusRow, hasStatusRowConsumer, notifyStatusRowChange } from "../extensions/lib/status-row.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const home = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
@@ -221,4 +221,43 @@ test("状态行消费方：没有 todo 时子代理会走自挂 widget 的分支
 		release();
 	}
 	assert.equal(hasStatusRowConsumer(), false);
+});
+
+test("状态行变化通知：显示端挂/摘时触发，解绑后停止", () => {
+	let hits = 0;
+	const release = bindStatusRowChange(() => {
+		hits += 1;
+	});
+	try {
+		notifyStatusRowChange();
+		assert.equal(hits, 1);
+	} finally {
+		release();
+	}
+	notifyStatusRowChange();
+	assert.equal(hits, 1);
+});
+
+test("状态行消费方：空表暂时不显示时保留登记，运行期死后才清掉", () => {
+	let mounted = false;
+	const release = claimStatusRow(() => mounted);
+	try {
+		assert.equal(hasStatusRowConsumer(), false, "空表不算显示端");
+		mounted = true;
+		assert.equal(hasStatusRowConsumer(), true, "重新挂载后同一登记继续生效");
+		mounted = false;
+		assert.equal(hasStatusRowConsumer(), false);
+	} finally {
+		release();
+	}
+
+	let alive = false;
+	const releaseDead = claimStatusRow(() => (alive ? true : undefined));
+	try {
+		assert.equal(hasStatusRowConsumer(), false, "dead probe 视为不存在");
+		alive = true;
+		assert.equal(hasStatusRowConsumer(), false, "死登记被清掉后不会复活");
+	} finally {
+		releaseDead();
+	}
 });
