@@ -17,6 +17,8 @@ import {
 	resolveSkillPaths,
 } from "../extensions/subagent/agents.ts";
 import { validateTaskBrief } from "../extensions/subagent/contract.ts";
+import { formatSetupStatus, lowPrivSupported } from "../extensions/subagent/lowpriv-setup.ts";
+import { claimStatusRow, hasStatusRowConsumer } from "../extensions/lib/status-row.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const home = mkdtempSync(join(tmpdir(), "pi-subagent-test-"));
@@ -198,4 +200,25 @@ test("validateTaskBrief：四段必填，start/paths 必须是数组", () => {
 	assert.equal(validateTaskBrief(brief), undefined);
 	assert.match(validateTaskBrief({ ...brief, goal: [] }) ?? "", /brief.goal is empty/);
 	assert.match(validateTaskBrief({ ...brief, start: "README.md" } as never) ?? "", /brief.start must be an array/);
+});
+
+test("低权隔离只在 Windows 提供；其他平台不提示 /subagent-setup", () => {
+	assert.equal(lowPrivSupported("win32"), true);
+	assert.equal(lowPrivSupported("darwin"), false);
+	assert.equal(lowPrivSupported("linux"), false);
+	assert.equal(
+		formatSetupStatus({ status: "unsupported", configFile: "x", bridge: "" }),
+		"低权隔离仅 Windows 可用",
+	);
+});
+
+test("状态行消费方：没有 todo 时子代理会走自挂 widget 的分支", () => {
+	assert.equal(hasStatusRowConsumer(), false);
+	const release = claimStatusRow();
+	try {
+		assert.equal(hasStatusRowConsumer(), true);
+	} finally {
+		release();
+	}
+	assert.equal(hasStatusRowConsumer(), false);
 });

@@ -1,5 +1,6 @@
 /**
  * subagent 状态摘要：拼进 todo widget 标题行右侧（lib/status-row.ts 注册表）；任务详情走 F2 浮层（watch.ts）。
+ * 宿主没有 todo 时（如只装发布包 pi-subagent）由 index.ts 用 renderWidget 自己挂一行，显示不依赖可选扩展。
  *
  * 只在这里做「怎么画」；把摘要推进 todo 行由 `index.ts` 负责（setRightText）。
  * 纯函数便于单测。文本模式（print / ACP）下 todo widget 不挂载，注册表只存不显示。
@@ -118,8 +119,8 @@ function withWatchHint(header: string, paint: Paint, width: number): string {
 }
 
 /**
- * 摘要自成一行时的旧渲染（保留给单测）：空行 + 右对齐摘要行（末尾挂浮层呼出键提示，按宽逐级降级）。
- * 主路径已改为拼进 todo 行右侧（index.ts 的 setRightText），本函数不再被 index.ts 调用。
+ * 摘要自成一行时的渲染：空行 + 右对齐摘要行（末尾挂浮层呼出键提示，按宽逐级降级）。
+ * 宿主没有 todo 时 index.ts 用它自挂一行；有 todo 时摘要仍拼进 todo 标题行右侧。
  * 任务不再逐行渲染：详情走 F2 浮层（`watch.ts`）。
  */
 export function renderWidget(rows: WidgetRow[], paint: Paint, width: number): string[] {

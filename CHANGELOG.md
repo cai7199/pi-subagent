@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 — 2026-12-13
+
+### Fixed
+
+- macOS and Linux no longer show `低权隔离未启用 · /subagent-setup` at startup. AppContainer is a Windows-only capability: `inspectLowPrivSetup` now reports `unsupported` on other platforms, the startup check is skipped there, and `/subagent-setup` answers with the platform limit instead of spawning `powershell.exe`. The first task also no longer warns that ACL isolation is inactive on those platforms.
+- The status line no longer disappears when the local `todo` extension is absent (the common case for package users). The subagent extension now checks `lib/status-row.ts` for a claimed right-side consumer at session start: with `todo` it keeps composing into the todo title row, without it the extension mounts its own widget with the same summary. `todo` claims the row with a runtime-liveness probe, so a dead runtime left by `/reload` cannot suppress the fallback.
+
 ## 0.1.10 — 2026-12-13
 
 ### Fixed

@@ -12,14 +12,16 @@
  */
 import { plainWidth, stripSgr, truncateAnsiSafe } from "./ansi-width.ts";
 
-type Registry = { rightText?: string; redraws: Set<() => void> };
+type Registry = { rightText?: string; redraws: Set<() => void>; consumers: Set<() => boolean> };
 
 const REG_KEY = Symbol.for("pi-local:status-row");
 const globalRegRecord = globalThis as unknown as Record<symbol, Registry>;
 if (globalRegRecord[REG_KEY] === undefined) {
-	globalRegRecord[REG_KEY] = { redraws: new Set() };
+	globalRegRecord[REG_KEY] = { redraws: new Set(), consumers: new Set() };
 }
 const REG: Registry = globalRegRecord[REG_KEY];
+// 旧版本运行时可能留下没有 consumers 字段的注册表；补齐而不是整块替换，保留已有的 rightText / redraws。
+REG.consumers ??= new Set();
 
 /** 推一行右侧文本（着色 ANSI 串，可带提示后缀）；undefined = 清空。存后即通知所有重画回调。 */
 export function setRightText(text: string | undefined): void {
@@ -37,6 +39,37 @@ export function setRightText(text: string | undefined): void {
 /** 当前右侧文本；没有（或已清空）为 undefined。 */
 export function getRightText(): string | undefined {
 	return REG.rightText;
+}
+
+/**
+ * 显示端（todo widget）登记“我会消费右侧文本”，返回注销函数。
+ *
+ * subagent 用 `hasStatusRowConsumer()` 判断把摘要推进注册表，还是自己挂一行
+ * （只装发布包 pi-subagent、没装 todo 时显示不能跟着消失）。
+ *
+ * probe 是运行期存活检查：`/reload` 换掉扩展运行期而 shutdown 钩子没跑到时，旧登记要能被识别为死掉，
+ * 不能让新运行期误以为“还有 todo 在显示”。
+ */
+export function claimStatusRow(probe: () => boolean = () => true): () => void {
+	REG.consumers.add(probe);
+	return () => {
+		REG.consumers.delete(probe);
+	};
+}
+
+/** 是否至少有一个活着的右侧文本消费方。死掉的登记在这里顺手清掉。 */
+export function hasStatusRowConsumer(): boolean {
+	for (const probe of [...REG.consumers]) {
+		let alive = false;
+		try {
+			alive = probe();
+		} catch {
+			alive = false;
+		}
+		if (alive) return true;
+		REG.consumers.delete(probe);
+	}
+	return false;
 }
 
 /**

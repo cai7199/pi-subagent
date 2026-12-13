@@ -6,7 +6,15 @@ import { depsDirOfCli, resolveDepsDir } from "./deps-guard.ts";
 import { LOWPRIV_BRIDGE_VERSION, lowPrivConfigFile, lowPrivConfigFromEnv, type LowPrivRuntimeConfig } from "./lowpriv-config.ts";
 import { disableSubagentAcl, enableSubagentAcl, readSubagentConfig } from "./config.ts";
 
-export type SetupStatus = "off" | "ready" | "setup-required" | "misconfigured";
+export type SetupStatus = "off" | "ready" | "setup-required" | "misconfigured" | "unsupported";
+
+/**
+ * 低权隔离就是 Windows AppContainer；macOS / Linux 上没有对应实现，子代理直接走内置路径与命令检查。
+ * 这些平台不该提示“未启用 /subagent-setup”，也不该让命令去调 powershell.exe。
+ */
+export function lowPrivSupported(platform: NodeJS.Platform = process.platform): boolean {
+	return platform === "win32";
+}
 
 export interface SetupReport {
 	status: SetupStatus;
@@ -71,20 +79,26 @@ interface CheckLocation { configFile: string; bridge: string; }
 function location(env: NodeJS.ProcessEnv): CheckLocation {
 	return { configFile: lowPrivConfigFile(), bridge: lowPrivConfigFromEnv(env).bridgeExe };
 }
-function setupReport(loc: CheckLocation, version?: string): SetupReport {
+function setupReport(loc: CheckLocation, version?: string, platform: NodeJS.Platform = process.platform): SetupReport {
+	if (!lowPrivSupported(platform)) {
+		return { ...loc, status: "unsupported", reason: "Windows AppContainer isolation is unavailable on this platform" };
+	}
 	if (!readSubagentConfig().acl || !loc.bridge) return { ...loc, status: "off" };
 	if (version?.trim() === LOWPRIV_BRIDGE_VERSION) return { ...loc, status: "ready" };
 	return { ...loc, status: "setup-required", reason: "AppContainer bridge or profile requires /subagent-setup" };
 }
-export function inspectLowPrivSetup(env = process.env, _options: { probeCredentials?: boolean } = {}): SetupReport {
+export function inspectLowPrivSetup(env = process.env, _options: { probeCredentials?: boolean; platform?: NodeJS.Platform } = {}): SetupReport {
 	const loc = location(env);
-	const probe = loc.bridge && existsSync(loc.bridge) ? spawnSync(loc.bridge, ["--check-profile"], { windowsHide: true, encoding: "utf8", timeout: 5000 }) : undefined;
-	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined);
+	const platform = _options.platform ?? process.platform;
+	// 非 Windows 上 bridge 是不存在的 .exe，探了也只会在 spawnSync 里报错；先判平台再判文件。
+	const probe = lowPrivSupported(platform) && loc.bridge && existsSync(loc.bridge) ? spawnSync(loc.bridge, ["--check-profile"], { windowsHide: true, encoding: "utf8", timeout: 5000 }) : undefined;
+	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined, platform);
 }
-export async function inspectLowPrivSetupAsync(env = process.env): Promise<SetupReport> {
+export async function inspectLowPrivSetupAsync(env = process.env, options: { platform?: NodeJS.Platform } = {}): Promise<SetupReport> {
 	const loc = location(env);
-	const probe = loc.bridge && existsSync(loc.bridge) ? await runCommand(loc.bridge, ["--check-profile"], 5000) : undefined;
-	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined);
+	const platform = options.platform ?? process.platform;
+	const probe = lowPrivSupported(platform) && loc.bridge && existsSync(loc.bridge) ? await runCommand(loc.bridge, ["--check-profile"], 5000) : undefined;
+	return setupReport(loc, probe?.status === 0 ? probe.stdout : undefined, platform);
 }
 
 export const SETUP_READY_NOTICE = "低权隔离已启动，/subagent-setup 可关闭";
@@ -97,9 +111,13 @@ export function disableLowPrivSetup(): { ok: boolean; line: string } {
 }
 
 /** `/subagent-setup` 无参数时按当前开关决定动作。 */
-export function setupActionFor(status: SetupStatus): "off" | "install" {
+export function setupActionFor(status: SetupStatus): "off" | "install" | "unsupported" {
+	if (status === "unsupported") return "unsupported";
 	return status === "ready" ? "off" : "install";
 }
+
+/** 非 Windows 上 `/subagent-setup` 的唯一一句说明。 */
+export const LOWPRIV_UNSUPPORTED_LINE = "低权隔离仅 Windows 可用；当前平台由内置路径与命令检查保护子代理";
 
 export function formatSetupStatus(report: SetupReport): string {
 	switch (report.status) {
@@ -110,6 +128,8 @@ export function formatSetupStatus(report: SetupReport): string {
 		case "setup-required":
 		case "misconfigured":
 			return "低权隔离需要初始化 · /subagent-setup";
+		case "unsupported":
+			return "低权隔离仅 Windows 可用";
 	}
 }
 
@@ -123,7 +143,10 @@ export function buildSetupCommand(config: LowPrivRuntimeConfig | undefined): { f
 		"-Extensions", fileURLToPath(new URL("../", import.meta.url)), ...(tooling ? ["-Tooling", tooling] : []), ...(config?.tooling ? ["-PersistTooling"] : []),
 		...(writeRoots.length ? ["-WriteRoots", ...writeRoots] : [])] };
 }
-export async function runLowPrivSetupAsync(env = process.env, timeoutMs = 180000): Promise<SetupRunResult> {
+export async function runLowPrivSetupAsync(env = process.env, timeoutMs = 180000, platform: NodeJS.Platform = process.platform): Promise<SetupRunResult> {
+	if (!lowPrivSupported(platform)) {
+		return { ok: false, status: 1, output: "Windows AppContainer isolation is unavailable on this platform" };
+	}
 	const launch = buildSetupCommand(lowPrivConfigFromEnv(env));
 	const result = await runCommand(launch.file, launch.args, timeoutMs, env);
 	if (result.status === 0) enableSubagentAcl();

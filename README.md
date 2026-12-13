@@ -118,6 +118,13 @@ The first existing file wins; fields are not merged across locations. Published 
 `writeRoots` are process-level write roots for the child; each entry includes its subtree. They are resolved against the config file's directory. This does not widen the model's tool-call write boundary: agent tools still write only inside the task worktree.
 
 `subagent-lowpriv.json` only carries ACL details (`bridge`, `tooling`). ACL is enabled by `subagent.json`'s `acl` field, not by this file. The package ships `subagent.example.json` and `subagent-lowpriv.example.json` as templates; examples are not read automatically.
+
+Low-privilege isolation is Windows-only (AppContainer). On macOS and Linux the extension does not prompt for `/subagent-setup` and dispatches every task with the built-in path/command checks; `/subagent-setup` reports the platform limit instead of trying to install anything.
+
+## Status line
+
+The extension renders its own one-line status (`◆ subagents · …`, `F2 open`) above the editor. When the local `todo` extension is loaded, the same text is composed into the right side of its title row instead, so the two do not take separate lines.
+
 ## Skills
 
 Pi already knows which skills the current profile can load. The parent reads the `<available_skills>` table from its system prompt and maps each declared bare name to that skill's absolute `SKILL.md` path. The child is started with `--no-skills` and receives only the resolved paths via `--skill`.

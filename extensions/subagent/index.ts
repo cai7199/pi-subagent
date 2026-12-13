@@ -22,7 +22,7 @@ import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktre
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
 import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
-import { SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, runLowPrivSetupAsync, setupActionFor, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
+import { LOWPRIV_UNSUPPORTED_LINE, SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, lowPrivSupported, runLowPrivSetupAsync, setupActionFor, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
 import { readSubagentConfig } from "./config.ts";
 import { customTypeOf, formatElapsedMs, formatTokens, Injector, stateLabel } from "./inject.ts";
 import {
@@ -104,8 +104,8 @@ import { createDispatch } from "./dispatch.ts";
 import { createFinalize } from "./finalize.ts";
 import { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, formatElapsed, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
 export { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines } from "./task-utils.ts";
-import { rightText, type Paint } from "./widget.ts";
-import { setRightText } from "../lib/status-row.ts";
+import { WIDGET_KEY, renderWidget, rightText, type Paint } from "./widget.ts";
+import { hasStatusRowConsumer, setRightText } from "../lib/status-row.ts";
 import { NO_PAINT, renderAsking, renderRecovered, widgetRows, widgetSignature } from "./subagent-panel.ts";
 export { stoppedHeader } from "./subagent-panel.ts";
 import { changedFilesBetween, createWorktree, coversPath, detectWipedInBranch, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, mergeWorktree, reclaimFinishedTasks, reclaimWorktree, readSeedSize, selectPatchPaths, validateWorktreeGitPointer } from "./worktree.ts";
@@ -210,6 +210,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	let widgetPaint: Paint | undefined;
 	/** 右侧状态文本已推过（rows 非空时）；推空需幂等判断 */
 	let pushedRight = false;
+	/** 宿主里有没有我们的 todo 扩展（它把摘要拼进标题行右侧）；undefined = 尚未检测，按“有”处理保持现状 */
+	let todoStatusRow: boolean | undefined;
+	/** 没有 todo 时本扩展自挂的 widget；有 todo 时始终 false（摘要走右侧文本） */
+	let selfWidgetMounted = false;
+	let selfWidgetRequestRender: (() => void) | undefined;
 	/** 上次重画时的内容签名，相同就不重画 */
 	let lastSignature = "";
 	/** 浮层用的单调版本号：persist/note/流式增量都自增，浮层只比它决定要不要重画 */
@@ -581,9 +586,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		// deps-guard：守卫报告与依赖树变化在 handle 上（paths.log 仍留一份审计副本）；卷类型不支持 ACL 时每个父会话只提示一次。
 		// 该提示是运维信息，走 UI 通道而不注入会话上下文（防御边界不裸给模型）；拿不到 ui 就静默不提示，也不占去重名额。
 		const guardUi = lateCtxRead((hostCtx) => hostCtx.ui) ?? widgetUi;
-		const guardNotice = guardUi ? guardNoticeOf(handle) : undefined;
+		// 非 Windows 上 deps-guard 的 ACL 层天然缺席，这不是异常；只在 Windows 报“本卷兜底不可用”。
+		const guardNotice = guardUi && process.platform === "win32" ? guardNoticeOf(handle) : undefined;
 		if (guardNotice) guardUi?.notify?.(guardNotice, "warning");
-		if (isolationIsFallback(handle.isolation) && !textOnlyNoticeShown) {
+		// 非 Windows 没有 AppContainer，回退是设计内状态；只对 Windows 上“本该有 ACL 却没生效”提示一次。
+		if (process.platform === "win32" && isolationIsFallback(handle.isolation) && !textOnlyNoticeShown) {
 			textOnlyNoticeShown = true;
 			guardUi?.notify?.("当前任务使用内置命令和路径检查，ACL 隔离未生效。", "warning");
 		}
@@ -1159,13 +1166,48 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 	// ── 预检文案 ────────────────────────────────────────
 
-		/**
-	 * 右侧状态文本的推/清。摘要不再单独占 widget 行（belowEditor 那套已拆掉），
-	 * 而是经 lib/status-row.ts 注册表推进 todo widget 标题行的右侧；宽度/截断/提示降级由
-	 * 显示方（todo.ts 的 composeRow）定，这里只给满提示的着色串。
-	 * paint 不再从 widget 工厂捕获（没有挂载了）：首次拿到 ui 时从 ui.theme 捕获，
-	 * 捕获后强制重推一次（签名闸门失效）。
-	 * 文本模式（print / ACP）下注册表只存不显示，推空/推串都是零副作用。
+	/**
+	 * 显示端探测：todo 扩展在工厂里用 claimStatusRow 登记（见 lib/status-row.ts），这里只问注册表。
+	 * 有 todo → 摘要拼进它标题行右侧（现状）；没有（例如只装了发布包 pi-subagent）→ 本扩展自己挂一行，
+	 * 子代理状态不会因为缺一个可选扩展就整块消失。
+	 * 登记时带运行期存活 probe：/reload 后旧 todo 即使漏了解绑，也不会让这里误以为还有显示端。
+	 */
+	function detectTodoStatusRow(): void {
+		todoStatusRow = hasStatusRowConsumer();
+	}
+
+	/** 摘掉本扩展自挂的 widget；force 连宿主里可能残留的同名 key 一起清（session_start）。 */
+	function unmountSelfWidget(force = false): void {
+		if (!selfWidgetMounted && !force) return;
+		selfWidgetMounted = false;
+		selfWidgetRequestRender = undefined;
+		try {
+			widgetUi?.setWidget?.(WIDGET_KEY, undefined);
+		} catch {
+			/* 会话已关闭/已被宿主换掉：清不掉就算了 */
+		}
+	}
+
+	/** 没有 todo 时自己挂一行摘要；渲染回调每次读当前 rows，不用重建组件。 */
+	function mountSelfWidget(): void {
+		// 没有 todo 消费右侧文本：把可能残留的推串清掉，避免之后 reload 出 todo 时冒出旧摘要。
+		setRightText(undefined);
+		pushedRight = false;
+		if (!widgetUi || typeof widgetUi.setWidget !== "function" || selfWidgetMounted) return;
+		widgetUi.setWidget(WIDGET_KEY, (tui, theme) => {
+			widgetPaint = theme;
+			selfWidgetRequestRender = () => tui.requestRender();
+			return {
+				render: (width: number) => renderWidget(widgetRows(order, tasks), widgetPaint ?? NO_PAINT, width),
+				invalidate: () => {},
+			};
+		});
+		selfWidgetMounted = true;
+	}
+
+	/**
+	 * 摘要的推/清。paint 在首次拿到 ui 时从 ui.theme 捕获；文本模式（print / ACP）下 setWidget 不存在、
+	 * 注册表只存不显示，两条路径都是零副作用。
 	 */
 	function refreshWidget(ui?: ExtensionContext["ui"], force = false): void {
 		if (ui) widgetUi = ui;
@@ -1178,6 +1220,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				setRightText(undefined);
 				pushedRight = false;
 			}
+			lastSignature = "";
+			unmountSelfWidget(force);
 			return;
 		}
 		// tick 里的这次读是最容易踩雷的一处：会话结束后 ctx 已 stale，直接读 hasUI 会抛，
@@ -1195,10 +1239,23 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		}
 
 		const signature = widgetSignature(rows);
-		if (!force && signature === lastSignature && pushedRight) return;
+		// 有 todo：右上角状态行（现状）。
+		if (todoStatusRow !== false) {
+			if (!force && signature === lastSignature && pushedRight) return;
+			lastSignature = signature;
+			unmountSelfWidget();
+			setRightText(rightText(rows, widgetPaint ?? NO_PAINT));
+			pushedRight = true;
+			return;
+		}
+		// 没有 todo：本扩展自己挂一行；挂上后只需按签名变化 requestRender。
+		if (!force && signature === lastSignature) return;
 		lastSignature = signature;
-		setRightText(rightText(rows, widgetPaint ?? NO_PAINT));
-		pushedRight = true;
+		if (selfWidgetMounted) {
+			selfWidgetRequestRender?.();
+			return;
+		}
+		mountSelfWidget();
 	}
 
 	// ── 句柄表 / 扫描 / 退出 ──────────────────────────────────────
@@ -1357,6 +1414,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	process.on("exit", onProcessExit);
 	pi.on("session_shutdown", () => {
 		process.off("exit", onProcessExit);
+		unmountSelfWidget();
 		// 本实例的任务级定时器不能等子进程退出回调再清：/reload 后旧实例若晚一步触发，
 		// 会拿旧 tasks 算出的忙碌级别发出去，把新实例刚公布的数目盖掉（last-write-wins）。
 		for (const rt of tasks.values()) {
@@ -1397,6 +1455,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// 低权隔离的用户侧入口：只暴露一个动作，不把账户/SID/ACL 细节抛给用户。
 	const runSetupAction = async (op: "check" | "install", ctx: ExtensionContext): Promise<string> => {
 		const before = await inspectLowPrivSetupAsync();
+		if (before.status === "unsupported") return LOWPRIV_UNSUPPORTED_LINE;
 		if (op === "check" || before.status === "ready") return formatSetupStatus(before);
 		if (!ctx.hasUI) return "低权隔离需要桌面终端执行 /subagent-setup";
 		const ok = await ctx.ui.confirm("配置低权隔离？", "需要一次 Windows UAC 授权。");
@@ -1413,7 +1472,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const mode = args.trim().toLowerCase();
 			const report = await inspectLowPrivSetupAsync();
-			const action = mode === "off" ? "off" : mode === "on" ? "install" : setupActionFor(report.status);
+			const action = mode === "off" ? "off" : mode === "on" ? (report.status === "unsupported" ? "unsupported" : "install") : setupActionFor(report.status);
+			if (action === "unsupported") {
+				notify(ctx.ui, LOWPRIV_UNSUPPORTED_LINE, "info");
+				return;
+			}
 			if (action === "off") {
 				const off = disableLowPrivSetup();
 				notify(ctx.ui, off.line, "warning");
@@ -1566,7 +1629,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		emitBusy();
 		// 低权隔离自检：启动时就提示，而不是等第一次只读任务已经跑成 text-only 才提示。
 		// 只做便宜检查（不 spawn bridge 验凭据）；凭据缺失由 /subagent-setup 的完整检查兜底。
-		if (ctx.hasUI) {
+		// 非 Windows 没有 AppContainer：这不算“没启用”，不提示 /subagent-setup。
+		if (ctx.hasUI && lowPrivSupported()) {
 			const isolation = inspectLowPrivSetup(process.env, { probeCredentials: false });
 			notify(ctx.ui, isolation.status === "ready" ? SETUP_READY_NOTICE : formatSetupStatus(isolation), "warning");
 		}
@@ -1654,6 +1718,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		}
 		// reload 会换掉整个运行时：新运行时的 widgetUi 还是空的，不在这里补一次，
 		// 之后所有 refreshWidget(undefined) 都在“没有 ui”上提前返回，widget 永远挂不回来。
+		// 先探测 todo 是否在场：有就沿用右侧状态行，没有就自己挂一行（发布包用户没有 todo）。
+		detectTodoStatusRow();
 		refreshWidget(ctx.ui, true);
 	});
 
