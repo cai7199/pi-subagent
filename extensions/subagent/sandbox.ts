@@ -73,7 +73,7 @@ const PIP_PATTERN = /(?:^|[\s;&|(`])pip3?\s+install\b/i;
 /**
  * npx / `npm exec` 的取舍：不全拦——npx 是一次性调本地已装二进制的合法常用法（`npx tsc --noEmit`、`npx eslint .`）；
  * 只拦「下载并执行远端包」的形态：前置标志带 `-y|--yes`（免确认直接装）或 `-p|--package`（指名包下载），
- * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读命令表 READONLY_COMMANDS 里，
+ * 或首个非标志 token 是安装动词（`npx add x`）。`npx` 不在只读白名单（READONLY_PURE_COMMANDS / READONLY_ARG_RULES）里，
  * 只读形态（explorer）由 :389 白名单天然拦死，这里只收紧 worker 写模式。
  */
 /** `npx -y pkg` / `npx --yes pkg` / `npm exec -y x`：-y/--yes 不带参，后面任意 token 都是远端包名 */
@@ -792,14 +792,22 @@ export function checkCommand(
 /** 去首尾引号：PowerShell 会把 `"--pre"` 当字面参数传给原生命令，查标志前先剥掉引号。 */
 const unquoteReadonlyToken = (token: string): string => token.replace(/^['"]+|['"]+$/g, "");
 
+/** 标志归一：按 bash 语义拼回引号片段与反斜杠转义——`-del'e'te`、`\-o` 到程序手上就是 `-delete`、`-o`。
+ * 不归一就是给闸门留一个「看起来不像开关」的后门（实测 `rg \-z`、`git \-o` 都能绕过各自的规则）。 */
+const normalizeFlag = (token: string): string => unquoteReadonlyToken(token).replace(/["']/g, "").replace(/\\/g, "");
+
+/** find/sort/diff 用：`$…`（变量、`$'…'` 的 ANSI-C 引号）解不出实参，按不安全处理（fail-closed）。 */
+const readonlyFlagToken = (token: string): string | null =>
+	unquoteReadonlyToken(token).startsWith("$") ? null : normalizeFlag(token);
+
 /** `%G` 是 git 的签名状态占位符；`--format=%G?` 会像 `--show-signature` 一样调 gpg。
  * 其余是写文件/改配置/启动外部程序（diff、textconv、filter、pager）的开关；git 长选项
  * 允许唯一前缀缩写，所以按前缀拦。 */
 function gitDangerousArg(token: string): boolean {
-	const x = unquoteReadonlyToken(token);
+	const x = normalizeFlag(token);
 	const lower = x.toLowerCase();
 	// 不在这里拦 `-c`：子命令后的 `-c` 是 combined diff（只读）；全局 `git -c k=v`
-	// 会在 stripGitGlobalOptions 后把 `-c` 当子命令，`GIT_READONLY_SUBCOMMANDS` 自然拒掉。
+	// 会在 stripGitGlobalOptions 后把 `-c` 当子命令，`readonlyGitAllowed` 的子命令 switch 自然拒掉。
 	return x.includes("%G") || x.startsWith("-o") || x.startsWith("-O") ||
 		lower.startsWith("--config") || lower.startsWith("--no-i") || lower === "--out" || lower.startsWith("--out=") ||
 		lower === "--output" || lower.startsWith("--output=") ||
@@ -821,10 +829,11 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 	// `git -C E:\repo log` 的子命令是 log 而不是 -C；写类子命令（`git -C x branch -d`）同样落进第三 token 校验
 	const tail = stripGitGlobalOptions(args);
 	const sub = (tail[0] ?? "").toLowerCase();
-	if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return false;
-	const third = unquoteReadonlyToken(tail[1] ?? "").toLowerCase();
+	const third = normalizeFlag(tail[1] ?? "").toLowerCase();
 	// 除第三个 token 外，后面任何一个「改 ref」标志也要拦（`git branch -a -d x`）。
 	const refSafe = !tail.slice(1).some(gitRefWriteFlag);
+	// 子命令分类表只此一份：下面 switch 没列到的子命令一律拒（没有「白名单里写了就放行」的默认分支）；
+	// 想放一个新子命令，先在这里给它一行，再重读它自己的写盘/执行开关。
 	switch (sub) {
 		case "branch": return refSafe && gitBranchArgAllowed(third);
 		case "tag": return refSafe && gitTagArgAllowed(third);
@@ -833,7 +842,9 @@ function readonlyGitAllowed(tokens: string[]): boolean {
 		case "stash": return third === "list" || third === "show";
 		case "reflog": return third === "" || third === "show" || third === "exists" || third.startsWith("-");
 		case "notes": return third === "" || third === "list" || third === "show";
-		default: return true;
+		// 子命令本身只读；具体写开关由上面的 gitDangerousArg / gitRefWriteFlag 逐 token 拦。
+		// 白名单只此一份：两边都没列的子命令 = 拒（不存在「写了名字就默认放行」的支）。
+		default: return GIT_PLAIN_READONLY.has(sub);
 	}
 }
 
@@ -843,7 +854,7 @@ function readonlyRgAllowed(tokens: string[]): boolean {
 	// 短选项可能簇写（-rz、-nz），按簇检测。`--` 之后的 token 是路径/模式，不再当选项。
 	let endOfOptions = false;
 	for (const t of tokens.slice(1)) {
-		const x = unquoteReadonlyToken(t);
+		const x = normalizeFlag(t);
 		if (x === "--") { endOfOptions = true; continue; }
 		if (endOfOptions) continue;
 		const lower = x.toLowerCase();
@@ -884,22 +895,104 @@ function readonlyTscAllowed(tokens: string[]): boolean {
 	return tokens.length === 2 && tokens[1] === "--version";
 }
 
-/** 三层只读表：
- *   1. READONLY_COMMANDS：允许的规范命令名（分类注释，纯读命令只进这一层）；
- *   2. READONLY_ARG_RULES：需要收紧参数的命令 → 参数校验器（git/rg/node/npm/tsc/get-*）；
- *   3. READONLY_ALIASES：常见只读别名 → 规范名（`gci`/`cat`/`sl`…），查表前先归一。
- * 纯读命令不需要参数校验器；有外部执行/写盘开关的命令必须挂 ARG_RULES。
+/** 别名表只在 PowerShell 上成立：`sort`/`diff`/`ls` 由 PowerShell 解析成 cmdlet，参数语义由 cmdlet 定；
+ * macOS/Linux 上这几个名字是另一批程序（`sort -o` 写盘、GNU `diff --output` 写盘），借 cmdlet 的「无参数规则」就是洞。 */
+const IS_WIN = process.platform === "win32";
+
+/** find 的参数是表达式语言，按**白名单**判。一张表，每行标出它吃什么：
+ *   "none" = 不收值；"arg" = 收一个值（值按 find 的语法原样吞，`-name -delete` 里的 `-delete` 是 pattern，
+ *   不是谓词）；"op" = 逻辑运算符。同一个名字写两遍会被 tsc 的 TS1117 拦成编译错误，不存在「归错类」。
+ * `-delete`、`-exec` 一族、`-ok` 一族、`-fprint` 一族与今后新增的未知谓词根本不在表里，一律拒。 */
+const FIND_FLAGS: Record<string, "arg" | "none" | "op"> = {
+	// 测试：收一个值（pattern / 尺寸 / 时间 / 用户……）
+	"-name": "arg", "-iname": "arg", "-path": "arg", "-ipath": "arg", "-wholename": "arg", "-iwholename": "arg",
+	"-lname": "arg", "-ilname": "arg", "-regex": "arg", "-iregex": "arg", "-type": "arg", "-xtype": "arg",
+	"-size": "arg", "-perm": "arg", "-user": "arg", "-group": "arg", "-uid": "arg", "-gid": "arg",
+	"-inum": "arg", "-links": "arg", "-samefile": "arg", "-fstype": "arg",
+	"-mtime": "arg", "-mmin": "arg", "-atime": "arg", "-amin": "arg", "-ctime": "arg", "-cmin": "arg",
+	"-newer": "arg", "-anewer": "arg", "-cnewer": "arg", "-used": "arg",
+	// 测试：不收值
+	"-empty": "none", "-nouser": "none", "-nogroup": "none", "-readable": "none", "-writable": "none",
+	"-executable": "none", "-true": "none", "-false": "none",
+	// 全局选项 / 遍历控制（BSD 独占的 E X s d x flags acl 与 GNU 的 -files0-from/-D 都在内）
+	"-maxdepth": "arg", "-mindepth": "arg", "-regextype": "arg", "-files0-from": "arg", "-D": "arg", "-flags": "arg",
+	"-depth": "none", "-xdev": "none", "-mount": "none", "-noleaf": "none", "-follow": "none", "-daystart": "none",
+	"-ignore_readdir_race": "none", "-noignore_readdir_race": "none",
+	"-H": "none", "-L": "none", "-P": "none", "-d": "none", "-x": "none", "-E": "none", "-X": "none", "-s": "none",
+	"-acl": "none", "-O": "none", "-O0": "none", "-O1": "none", "-O2": "none", "-O3": "none",
+	// 动作：只往 stdout 写
+	"-print": "none", "-print0": "none", "-printf": "arg", "-ls": "none", "-prune": "none", "-quit": "none",
+	// 逻辑运算符
+	"-a": "op", "-and": "op", "-o": "op", "-or": "op", "-not": "op",
+};
+
+/** `-newerXY` 是 -newer 的家族（X/Y 取 a/B/c/m/t），也要一个值；组合 16 种，不往表里写。 */
+const FIND_NEWER_XY = /^-newer[abcm][abcmt]$/;
+
+function readonlyFindAllowed(tokens: string[]): boolean {
+	for (let i = 1; i < tokens.length; ) {
+		const x = readonlyFlagToken(tokens[i]);
+		if (x === null) return false; // `$…` 解不出实参
+		if (!x.startsWith("-")) { i++; continue; } // 路径、`!` / `(` / `)` 、逗号
+		const kind: string | undefined = FIND_FLAGS[x]; // 表外（含 -delete / -exec / 未知谓词）= undefined
+		if (kind === "arg" || FIND_NEWER_XY.test(x)) { i += 2; continue; } // 连值一起吞
+		if (kind !== undefined) { i++; continue; }
+		return false;
+	}
+	return true;
+}
+
+/** 长选项前缀名：GNU 接受唯一前缀缩写（`--out=` 就是 `--output=`），返回命中的完整名。 */
+function longFlagPrefix(flag: string, names: string[]): string | undefined {
+	const name = /^--([a-z-]+)/.exec(flag)?.[1];
+	return name !== undefined ? names.find((n) => n.startsWith(name)) : undefined;
+}
+
+/** 扫一遍选项表：`--` 之后的 token 是文件名，不再当开关；`$…` 解不出实参时按危险算。 */
+function firstDangerousFlag(tokens: string[], isDangerous: (flag: string) => boolean): string | undefined {
+	let endOfOptions = false;
+	for (const t of tokens.slice(1)) {
+		const x = readonlyFlagToken(t);
+		if (x === null) return t;
+		if (endOfOptions) continue;
+		if (x === "--") { endOfOptions = true; continue; }
+		if (isDangerous(x)) return x;
+	}
+	return undefined;
+}
+
+/** sort：`-o` 写输出文件（可连写成 `-oFILE`）、`-T` 换临时目录、`--compress-program` 执行外部程序 */
+const sortDangerousFlag = (x: string): boolean =>
+	x.startsWith("-o") || x.startsWith("-T") || longFlagPrefix(x, ["output", "temporary-directory", "compress-program"]) !== undefined;
+
+/** diff：GNU 的 `--output=FILE` 写盘；BSD diff 没有这个开关，但 POSIX 侧共用一张表 */
+const diffDangerousFlag = (x: string): boolean => longFlagPrefix(x, ["output"]) !== undefined;
+
+function readonlySortAllowed(tokens: string[]): boolean {
+	return firstDangerousFlag(tokens, sortDangerousFlag) === undefined;
+}
+
+function readonlyDiffAllowed(tokens: string[]): boolean {
+	return firstDangerousFlag(tokens, diffDangerousFlag) === undefined;
+}
+
+/** 三层只读表（能放行的只有下面这三种路径，没有第四种）：
+ *   1. READONLY_PURE_COMMANDS：已逐个核过「任何参数组合都不写盘、不起外部程序」的纯读命令；
+ *   2. READONLY_ARG_RULES：有写盘/执行开关的命令 → 参数校验器（git/rg/find/sort/diff/node/npm/tsc/get-*）；
+ *   3. READONLY_ALIASES：常见只读别名 → 规范名（`gci`/`cat`/`sl`…），查表前先归一，**只在 Windows 上查**。
+ * 两张命令表都不在 = 拒；1 与 2 重叠时 2 生效（更严的那条赢）。
  */
 type ReadonlyRule = (tokens: string[]) => boolean;
 
-/** 第 2 层：需要参数校验的命令。没挂在这里的命令走默认“任意参数”，
- * 但只允许 READONLY_COMMANDS 里列出的命令。 */
+/** 第 2 层：有参数风险的命令 → 校验器。没挂在这里、也不在 READONLY_PURE_COMMANDS 里的名字一律拒。 */
 const READONLY_ARG_RULES = new Map<string, ReadonlyRule>([
 	["git", readonlyGitAllowed],
 	["rg", readonlyRgAllowed],
 	["get-command", readonlyGetCommandAllowed],
 	["get-help", readonlyGetHelpAllowed],
 	["node", readonlyNodeAllowed], ["npm", readonlyNpmAllowed], ["tsc", readonlyTscAllowed],
+	// find 是表达式语言，sort/diff 有写盘开关（`sort -o`、GNU `diff --output`）：参数必须收紧
+	["find", readonlyFindAllowed], ["sort", readonlySortAllowed], ["diff", readonlyDiffAllowed],
 ]);
 
 /** 这些 cmdlet 的 -Property / -GroupBy（以及位置参数）接受 scriptblock；变量/样条/类型转换
@@ -910,11 +1003,14 @@ const READONLY_SCRIPTBLOCK_CMDLETS = new Set([
 	"select-object", "sort-object", "group-object", "compare-object", "join-string", "measure-object", "format-table", "format-list",
 ]);
 
-/** 第 1 层：规范命令白名单。按用途分组，新增只读命令只改这里；
- * 有参数风险的同时在 READONLY_ARG_RULES 挂校验器。 */
-const READONLY_COMMANDS = new Set([
+/** 第 1 层：纯读命令。放进这张表就是承认「这个程序在任何参数组合下都不写盘、不起外部程序」；
+ * 新增一条前先核它有没有输出文件/执行类开关（像 `sort -o`、`find -exec` 那种，该去 READONLY_ARG_RULES
+ * 挂校验器）。按用途分组，每组的注释就是这一组放行的理由。 */
+const READONLY_PURE_COMMANDS = new Set([
 	// 搜索 / 版本控制
-	"git", "rg", "findstr", "find", "where.exe", "grep", "jq", "head", "tail", "wc", "uniq", "cut", "tr",
+	// find 与 findstr/where.exe 同名不同物：find 在 POSIX 上是带 -exec/-delete 的表达式语言，
+	// 参数由 ARG_RULES 的 FIND_WRITE_PRIMARIES 收紧（Windows 的 find.exe 同样过这道规则）。
+	"git", "rg", "find", "findstr", "where.exe", "grep", "jq", "head", "tail", "wc", "uniq", "cut", "tr",
 	// 文件与路径读取
 	"get-childitem", "get-content", "select-string", "get-location", "get-item", "test-path", "resolve-path", "convert-path",
 	"get-command", "get-help",
@@ -940,6 +1036,10 @@ const READONLY_COMMANDS = new Set([
 	"get-runspace", "get-psbreakpoint", "get-tracesource", "get-typedata", "get-formatdata", "get-pshostprocessinfo",
 	"get-package", "get-appxpackage", "get-netfirewallrule", "get-dnsclientcache", "get-smbshare", "get-printer",
 	"import-clixml", "import-powershelldatafile",
+	// POSIX 同名不同物：这些名字在 Windows 上是 PowerShell 别名（别名只在 Windows 查），在 macOS/Linux 上是另一批
+	// 程序。只收没有输出文件/执行开关的；sort/diff 靠 ARG_RULES 收紧，find 见 FIND_WRITE_PRIMARIES。
+	"ls", "cat", "pwd", "cd", "echo", "sleep", "ps", "date", "type", "which", "uname", "id", "history", "help", "pushd", "popd",
+	"sort", "diff",
 	// 运行时只读子集（参数由 ARG_RULES 收紧）
 	"node", "npm", "tsc",
 ]);
@@ -987,11 +1087,12 @@ function stripGitGlobalOptions(args: string[]): string[] {
 	return args.slice(i);
 }
 
-/** git 只读子命令；branch/tag/remote/worktree/stash 再校验第三 token（两段式组合） */
-const GIT_READONLY_SUBCOMMANDS = new Set([
+/** 子命令本身只读、不需要额外参数校验的那些（`branch`/`tag`/`remote`/… 在 `readonlyGitAllowed` 的 switch
+ * 里另有第三 token 校验）。与那边的 `default: return GIT_PLAIN_READONLY.has(sub)` 配合：两边都没列的子命令 = 拒。 */
+const GIT_PLAIN_READONLY = new Set([
 	"status", "log", "show", "diff", "diff-tree", "merge-base", "show-ref", "grep", "ls-files", "ls-tree", "rev-parse",
-	"cat-file", "blame", "describe", "shortlog", "rev-list", "name-rev", "for-each-ref", "check-ignore", "check-attr", "count-objects", "verify-pack", "version",
-	"branch", "tag", "remote", "worktree", "stash", "reflog", "notes",
+	"cat-file", "blame", "describe", "shortlog", "rev-list", "name-rev", "for-each-ref", "check-ignore", "check-attr",
+	"count-objects", "verify-pack", "version",
 ]);
 function gitBranchArgAllowed(third: string): boolean {
 	if (third === "") return true;
@@ -1025,12 +1126,10 @@ const GIT_REF_WRITE_LONG = new Set([
 ]);
 /** 短标志还可能是簇起来的：`git branch -ad`、`git tag -ld`。d/D/m/M/c/C/f 都是改 ref 的。 */
 function gitRefWriteFlag(token: string): boolean {
-	const t = token.replace(/^['"]+|['"]+$/g, "");
+	const t = normalizeFlag(token);
 	if (GIT_REF_WRITE_LONG.has(t.toLowerCase())) return true;
 	return /^-[a-zA-Z]*[dDmMcCfF][a-zA-Z]*$/.test(t);
 }
-/** D4：重定向 / 命令替换 / 内联执行——“一条只读命令顺手写出一个文件”的经典口子 */
-const READONLY_REDIRECT = />{1,2}|<|\$\(|`/;
 
 /** 组后尾巴的语法：二元运算符 + 表达式序列；表达式可由一元 `-not`/`!`/`-bnot`/`-`/`+` 前缀 + 原子组成。
  * 原子只接受引号字符串、变量（可带属性/索引）、数字、已校验的括号组；裸词、方法调用、cast 一律无 token。
@@ -1111,8 +1210,11 @@ function readonlySegmentAllowed(segment: string): boolean {
 	// 剥首 token 的引导引号：`'Get-Content' x` 按去掉引号后的名字判。
 	const firstSep = body.search(/\s/);
 	const rawExe = (firstSep === -1 ? body : body.slice(0, firstSep)).replace(/^['"]+/g, "").replace(/['"]+$/g, "").toLowerCase();
-	const exe = READONLY_ALIASES.get(rawExe) ?? rawExe;
-	if (!READONLY_COMMANDS.has(exe)) return false;
+	// 别名只对 PowerShell 成立：POSIX 上 `sort -o x` 归一成 sort-object 就会绕过 sort 自己的参数规则
+	const exe = IS_WIN ? (READONLY_ALIASES.get(rawExe) ?? rawExe) : rawExe;
+	// 白名单 = 挂了参数规则的名字 ∪ 已核过纯读的名字；两者都不是直接拒——没有「没写规则就默认放行」这种分支。
+	const rule = READONLY_ARG_RULES.get(exe);
+	if (!rule && !READONLY_PURE_COMMANDS.has(exe)) return false;
 	// 参数位出现未加引号的 ( ) { } 一律拒（引号内的正则/路径不误伤）。
 	if (hasUnquotedEvalChar(body)) return false;
 	const tokens = splitReadonlyArgs(body);
@@ -1125,8 +1227,7 @@ function readonlySegmentAllowed(segment: string): boolean {
 			if (/[$@]|scriptblock/i.test(token)) return false;
 		}
 	}
-	const rule = READONLY_ARG_RULES.get(exe);
-	return rule ? rule(tokens) : true;
+	return rule ? rule(tokens) : READONLY_PURE_COMMANDS.has(exe); // 没规则时，放行的理由只能是「已核过纯读」
 }
 
 /** 引号感知切段：`|` / `;` / `&&` / 单个 `&` / 换行 在引号外且括号深度 0 时切段；
@@ -1588,12 +1689,32 @@ function readonlyValueExpressionAllowed(inner: string): boolean {
 	return readonlyTailAllowed("-eq " + inner);
 }
 
-/** 只读模式命令判定：含重定向/命令替换/反引号即拒；引号外（括号深度 0）按 | && ; & 换行
+/** D4：重定向 / 命令替换 / 内联执行——“一条只读命令顺手写出一个文件”的经典口子。
+ * 引号内不算：`rg '=>' src/`、`grep 'List<T>' src`、`find . -name 'a<b'` 都是普通模式（bash 与 PowerShell
+ * 都把引号里的 `>` / `<` 当字面量）；双引号里只有 `$(…)` 与反引号会展开（PowerShell 的反引号是转义符，保守仍拒）。 */
+function hasReadonlyShellSyntax(command: string): boolean {
+	let quote: '"' | "'" | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (ch === "`") return true; // 两个 shell 的只读命令都不需要反引号
+		if (ch === '"' || ch === "'") {
+			if (quote === ch) quote = undefined;
+			else if (quote === undefined) quote = ch;
+			continue;
+		}
+		if (quote === "'") continue; // 单引号里全是字面量
+		if (ch === "$" && command[i + 1] === "(") return true; // 双引号里也会展开
+		if (quote === undefined && (ch === ">" || ch === "<")) return true;
+	}
+	return false;
+}
+
+/** 只读模式命令判定：引号外的重定向/命令替换/反引号即拒；引号外（括号深度 0）按 | && ; & 换行
  * 切段逐段判白名单（splitReadonlySegments）。段首子表达式只放行「白名单命令 + 属性/索引」，
  * 方法调用/参数位括号/脚本块一律拒。引号未闭合或括号不配对整条拒（保守）。
  * 纯函数，不读 env、不读文件 */
 export function checkReadonlyCommand(command: string): { ok: true } | { ok: false; reason: string } {
-	if (READONLY_REDIRECT.test(command)) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
+	if (hasReadonlyShellSyntax(command)) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
 	const segments = splitReadonlySegments(command);
 	if (segments === null) return { ok: false, reason: SANDBOX_READONLY_SHELL_TEXT };
 	for (const segment of segments) {

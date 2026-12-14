@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.13 — 2026-12-14
+
+### Fixed
+
+- macOS and Linux: the read-only gate now judges a command by the POSIX program that actually runs, not by the Windows cmdlet it is aliased to. `find -delete` / `-exec` / `-fprint`, `sort -o` and `diff --output` used to pass the gate as if they were `find.exe`, `Sort-Object` and `Compare-Object`; they are rejected now, so a read-only role can no longer write files or start programs through those names.
+- Escaped flags no longer slip past the argument checks: `git log \-o out.txt` and `rg \-z` are rejected, and `rg \-\-pre <program>` — which starts an arbitrary program — is blocked as well.
+
+### Changed
+
+- Read-only roles keep an explicit set of POSIX read commands (`ls`, `cat`, `pwd`, `cd`, `echo`, `grep`, `head`, `tail`, `wc`, plain `find` / `sort` / `diff`, …) instead of relying on Windows aliases. `find` is parsed as an expression: read-only tests plus `-print` / `-printf` / `-ls` / `-prune` / `-quit` are allowed and anything unlisted is rejected.
+- Redirect detection is quote-aware: `rg '=>' src/` and `grep 'List<T>' src` are no longer refused as shell redirects, while unquoted `>`, `<`, `$(…)` and backticks still are.
+
 ## 0.1.12 — 2026-12-13
 
 ### Fixed
