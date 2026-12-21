@@ -47,7 +47,7 @@ const LOCAL_EXTENSIONS = [
 	"subagent",
 	"subagent-child",
 	"subagent-sandbox",
-	"office-docx",
+	"office",
 	"screenshot",
 ];
 

@@ -45,17 +45,17 @@ import {
 	sandboxRuntimeWriteText,
 } from "./contract.ts";
 
-const PATH_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "office-docx"]);
+const PATH_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "office__docx", "office__xlsx", "office__pptx", "office__pdf"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const COMMAND_TOOLS = new Set(["powershell", "bash"]);
 /**
- * 读写由 `op` 决定的工具。office-docx 是 codemode-only 的单一工具：`office_read` / `office_render`
- * 只读目标，`office_write` / `office_edit` 才落盘。**它写盘靠 Python 子进程**，Node 的 permission
+ * 读写由 `op` 决定的工具。四个 office 工具（office__docx / __xlsx / __pptx / __pdf）是 codemode-only：`office_read` / `office_render`
+ * 只读目标，`office_write` / `office_edit` 才落盘。**它们写盘靠 Python 子进程**，Node 的 permission
  * model 管不到子进程（见 rpc.ts 里那句「被 spawn 的非 Node 程序不受 permission model 约束」），
  * 所以这里是它唯一的越界闸门。漏掉它的后果：worker 能往 worktree 外面写 .docx/.xlsx/.pptx，
  * 而 `--allow-fs-write` 拦不住。
  */
-const OP_WRITE_TOOLS = new Set(["office-docx"]);
+const OP_WRITE_TOOLS = new Set(["office__docx", "office__xlsx", "office__pptx", "office__pdf"]);
 const WRITE_OPS = new Set(["office_write", "office_edit"]);
 
 /**
@@ -1736,12 +1736,12 @@ function writeAudit(taskDir: string | undefined, verdict: "ALLOW" | "BLOCK", too
 const pathOf = (input: unknown): string | undefined => {
 	if (!input || typeof input !== "object") return undefined;
 	const record = input as Record<string, unknown>;
-	// `target` 是 office-docx 的键名（它有意不叫 path：pi-lens 会把带 path 的外来写工具学成 mutation）。
+	// `target` 是 office__* 的键名（它有意不叫 path：pi-lens 会把带 path 的外来写工具学成 mutation）。
 	const value = record.path ?? record.file_path ?? record.filePath ?? record.dir ?? record.target;
 	return value === undefined ? undefined : String(value);
 };
 
-/** 一次工具调用的读写模式：office-docx 看 `op`，其余按工具名。 */
+/** 一次工具调用的读写模式：office__* 看 `op`，其余按工具名。 */
 const pathModeOf = (toolName: string, input: unknown): "read" | "write" => {
 	if (WRITE_TOOLS.has(toolName)) return "write";
 	if (!OP_WRITE_TOOLS.has(toolName)) return "read";
@@ -1749,7 +1749,7 @@ const pathModeOf = (toolName: string, input: unknown): "read" | "write" => {
 	return WRITE_OPS.has(String(record.op ?? "")) ? "write" : "read";
 };
 
-/** 要过闸的路径清单：主目标按 op 的读写模式；office-docx 的 `out_dir` 恒按写（render 往那里写 PNG）。 */
+/** 要过闸的路径清单：主目标按 op 的读写模式；office__* 的 `out_dir` 恒按写（render 往那里写 PNG）。 */
 const pathChecks = (toolName: string, input: unknown): Array<{ raw: string; mode: "read" | "write" }> => {
 	const checks: Array<{ raw: string; mode: "read" | "write" }> = [];
 	const raw = pathOf(input);
@@ -1804,7 +1804,7 @@ export default function (pi: { on: (name: string, fn: (event: any, ctx: any) => 
 		if (PATH_TOOLS.has(toolName)) {
 			const checks = pathChecks(toolName, input);
 			if (checks.length === 0) return;
-			// 写类按 write 模式判，读类按 read 模式全局放开；office-docx 一个工具两种模式，逐条路径分别判
+			// 写类按 write 模式判，读类按 read 模式全局放开；office__* 各工具都两种模式，逐条路径分别判
 			for (const { raw, mode } of checks) {
 				const forbidden = forbiddenPath(raw, mode, roots);
 				if (forbidden) {

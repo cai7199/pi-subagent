@@ -1388,8 +1388,8 @@ export const BUILTIN_AGENT_SOURCES: Readonly<Record<string, string>> = {
 description: Use when a change is self-contained: one deliverable, clear file scope, and a verifiable acceptance command. Runs in its own git worktree; returns the diff plus verification evidence.
 model: agnes/agnes-3.0-flash
 thinking: high
-tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, pi_lens_activate_tools, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, decompress, search_context, acp_status, acp_cache, office-docx
-extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guard, prompt-diet, billion-context, subagent-sandbox, cc-safety-net, office-docx
+tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, pi_lens_activate_tools, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, decompress, search_context, acp_status, acp_cache, office__docx, office__xlsx, office__pptx, office__pdf
+extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guard, prompt-diet, billion-context, subagent-sandbox, cc-safety-net, office
 # prompt-diet 把挂载的第三方扩展提示词换成我们自己的（纯提示词节流，模型看不出区别）；
 # billion-context（ACP）给子代理自己的历史做压缩，防上下文撑爆——子进程带 --no-extensions，
 # 不在这里点名就装不上；
@@ -1397,11 +1397,11 @@ extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guar
 # 又把它的 search_skills 过滤掉，压缩闸门只剩「读了技能正文就再也压不了」这一半。
 # 技能走原生清单（--skill 渲染的 <available_skills>，含绝对路径）+ read。
 # write-guard / cc-safety-net 是 harness 层、无提示词的拦截，模型无需知道其用法
-# codemode 扩展（如 office-docx）**必须**同时在 tools: 里点名：--tools 决定「允不允许注册」
+# codemode 扩展（如 office）每个工具**必须**同时在 tools: 里点名：--tools 决定「允不允许注册」
 # （宿主在注册前就丢掉没点名的扩展工具），exposure=codemode 才决定「给不给
 # 模型看」（_isDeclarable 只认 direct/model-only）。只写 extensions: 等于
 # 没装——扩展加载了，工具在注册前被白名单丢掉，codemode 脚本也调不到。
-skills: test-anti-patterns receiving-code-review office-docx ponytail writing chinese-documentation
+skills: test-anti-patterns receiving-code-review office ponytail writing chinese-documentation
 # context: none —— 不继承父会话注入的 AGENTS.md 之类，子代理只按 brief 干活
 context: none
 timeout: 1800

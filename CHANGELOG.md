@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14 — 2026-12-21
+
+### Changed
+
+- `office-docx` is now four format-specific codemode tools registered by the `office` extension: `office__docx`, `office__xlsx`, `office__pptx`, and `office__pdf`. Direct subtask prompts, the worker/explorer extension allowlists, skill lists, and the read-only sandbox path/op checks use the new names and check each write-capable tool per path.
+- The side-question panel's terminal input decoding, width clamps, and frame drawing moved to `extensions/lib/overlay.ts`; `watch.ts` imports and re-exports the same names, so the subagent watch view behaves the same.
+
 ## 0.1.13 — 2026-12-14
 
 ### Fixed
