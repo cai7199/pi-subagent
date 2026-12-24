@@ -6,19 +6,75 @@
 
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { stopReason } from "./contract.ts";
+import { NO_POLL_TEXT, STATUS_ROWS, stopReason } from "./contract.ts";
 import type { SubagentContext } from "./context.ts";
 import { formatTokens, stateLabel } from "./inject.ts";
 import { readIndex, readJson as readJsonFile, readMeta, resolveTaskId, taskDirFor, taskPaths } from "./state.ts";
 import { formatElapsed, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
 import { TERMINAL_STATES, type TaskMeta, type TaskRuntime } from "./types.ts";
-import { STATUS_ROWS } from "./contract.ts";
+
+/** 窗口内状态没变时，第二次起的 status 不再重排整张表，只回一句「没变，别轮询」。
+ *  结果由 inject.ts 的 triggerTurn 推送；盯着 status 连查拿不到新信息，只会烧掉回合。
+ *  超过窗口再查（例如用户回来问进度）照样给全表。 */
+export const STATUS_REPEAT_WINDOW_MS = 30_000;
+
+/** 连续（中间没有任何别的工具调用、也没换 agent run）第几次 status 直接拒绝。
+ *  放行：第 1 次给全表，第 2 次无变化给警告，第 3 次起 `isError` 报错——
+ *  拒绝不是失败，是告诉模型「别查了，结果会自己推回来」。计数清零在 index.ts 的
+ *  tool_call / agent_start / input 钩子里；本模块的 resetPollGuard 负责清账。 */
+export const STATUS_POLL_LIMIT = 3;
+
+/** 决定「状态是否真的变了」的指纹：只认任务集合 + 运行时状态 + 待回答提问 + 软催收尾。
+ *  currentTool / 已耗时 / token 数的变化不算——那正是轮询会盯上的噪声。 */
+function statusSignature(ctx: SubagentContext): string {
+	return ctx.order
+		.map((id) => {
+			const rt = ctx.tasks.get(id);
+			if (!rt) return id;
+			const pending = rt.meta.pending ? `q${rt.meta.pending.n}` : "";
+			return `${id}:${rt.meta.state}:${pending}:${rt.meta.softAt ? "s" : ""}`;
+		})
+		.join("|");
+}
 
 export function createStatusOps(ctx: SubagentContext) {
+	/** calls：自上次清零以来连续 status 次数；sig/at：上一次 status 看到的状态指纹与时刻 */
+	let poll = { calls: 0, sig: "", at: 0 };
+
+	/** 清零连续计数（别的工具调用 / 新 agent run / 新用户输入）——下一次 status 重新给全表 */
+	function resetPollGuard() {
+		poll = { calls: 0, sig: "", at: 0 };
+	}
+
 	async function opStatus() {
 		if (ctx.order.length === 0) {
 			return textResult("No subagent tasks.");
 		}
+		const now = Date.now();
+		const sig = statusSignature(ctx);
+		const head = ctx.queue.length > 0 ? `running ${ctx.running()}, queued ${ctx.queue.length}` : `running ${ctx.running()}`;
+		const unchanged = poll.calls > 0 && poll.sig === sig && now - poll.at < STATUS_REPEAT_WINDOW_MS;
+		poll.calls += 1;
+		if (poll.calls >= STATUS_POLL_LIMIT) {
+			poll.sig = sig;
+			poll.at = now;
+			// 拒绝必须带 isError：codemode 会把 isError 的工具结果抛成 Error，
+			// 模型不能把它当成一份新鲜的 status 快照继续读；文案第一句就说清不是工具失败。
+			return textResult(
+				`status refused: call #${poll.calls} in a row with no other tool call in between — ${head}.\n` +
+					`This is not a tool failure — stop calling subagent_ops(status).\n${NO_POLL_TEXT}.`,
+				true,
+			);
+		}
+		if (unchanged) {
+			const since = now - poll.at;
+			poll.at = now;
+			return textResult(
+				`No change since last status ${formatElapsed(since)} ago — ${head}; the next status call will be refused.\n${NO_POLL_TEXT}.`,
+			);
+		}
+		poll.sig = sig;
+		poll.at = now;
 		// 新派发的排前面；超过上限只列最近的 STATUS_ROWS 条，更老的从这张清单里退场
 		const shown = ctx.order.slice(-STATUS_ROWS).toReversed();
 		const rows = shown.map((id) => {
@@ -38,11 +94,12 @@ export function createStatusOps(ctx: SubagentContext) {
 			const report = delivery ? ` · report: ${delivery}` : "";
 			return `${id} · ${rt.meta.spec.agent} · ${stateLabel(rt.meta.state)}${report} · ${elapsed}${ctx.budgetSpan(rt)} · ${formatTokens(rt.outTokens)} out${tail}${reason}${asking}${wrapUp}`;
 		});
-		const head = ctx.queue.length > 0 ? `running ${ctx.running()}, queued ${ctx.queue.length}` : `running ${ctx.running()}`;
 		const hidden = ctx.order.length - shown.length;
 		// 退场不等于丢失：这些任务还在，能按 id 续跑或丢弃，所以这行要说清去哪找
 		const footer = hidden > 0 ? [`+${hidden} older task(s) not listed — still reachable by id via subagent_ops(op:"resume") / subagent_ops(op:"drop")`] : [];
-		return textResult([head, ...rows, ...footer].join("\n"));
+		// 第 2 次连续 status 即使赶上状态变化也先预告：下一次不换别的工具调用就会被拒
+		const warning = poll.calls === STATUS_POLL_LIMIT - 1 ? ["", "status call 2 in a row with no other tool call — the next one will be refused."] : [];
+		return textResult([head, ...rows, ...footer, ...warning].join("\n"));
 	}
 
 	/**
@@ -161,7 +218,7 @@ export function createStatusOps(ctx: SubagentContext) {
 		return raw === "blocked" || raw === "request_changes" ? raw : undefined;
 	}
 
-	return { opStatus, stopTask, opInterrupt, locateTask, knownTaskIds, opTaskId, noTaskText, deliveryFlagOf };
+	return { opStatus, resetPollGuard, stopTask, opInterrupt, locateTask, knownTaskIds, opTaskId, noTaskText, deliveryFlagOf };
 }
 
 export type StatusOps = ReturnType<typeof createStatusOps>;

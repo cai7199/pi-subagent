@@ -592,37 +592,6 @@ export function lensHomeDir(env: NodeJS.ProcessEnv): string | undefined {
 	return home ? `${home}\\.pi-lens` : undefined;
 }
 
-/**
- * billion-context 的数据目录：`XDG_DATA_HOME`（缺省 `%USERPROFILE%/.local/share`）+ `billion-context`。
- *
- * 会话库已经由 `BILI_SESSIONS_DIR` 挪进 taskDir，但 MITM 的根证书不认那个变量：
- * `caDir()` = `dataDir()/ca`，worker 里没有写权限时 `ensureRootCA()` 直接
- * `ERR_ACCESS_DENIED`（FileSystemWrite, `…\.local\share\billion-context\ca`），proxy 起不来、
- * 只挂一张 startup-failure 页。与 pi-lens 同理，只放行这一个数据目录，不放行家目录。
- * 两个变量都没有时返回 undefined（不凭空造路径；与 agentStateDirOf 不同，这一项没有可证明的默认落点）。
- */
-export function biliDataDir(env: NodeJS.ProcessEnv): string | undefined {
-	const xdg = String(env.XDG_DATA_HOME ?? "").trim();
-	if (xdg) return join(xdg, "billion-context");
-	const home = String(env.USERPROFILE ?? env.HOME ?? "").trim();
-	return home ? join(home, ".local", "share", "billion-context") : undefined;
-}
-
-/**
- * billion-context 的状态目录：`XDG_STATE_HOME`（缺省 `%USERPROFILE%/.local/state`）+ `billion-context`。
- *
- * 这里住着代理的握手与登记：`instances/`（launcher 靠它认出自己 spawn 的子进程）、`bili.log`、
- * 端口 zone 文件、starting marker。只放行数据目录（ca/）不够：子代理写不了 instances/，launcher
- * 每次都会报「port 18787 is held by a different process」，然后重新 spawn 一个代理、再等 20-60 秒。
- * 实测症状：一个只读 worker 里连续起 6 个 `bili start` 子进程（端口 18787-18790），每个都白等一轮。
- */
-export function biliStateDir(env: NodeJS.ProcessEnv): string | undefined {
-	const xdg = String(env.XDG_STATE_HOME ?? "").trim();
-	if (xdg) return join(xdg, "billion-context");
-	const home = String(env.USERPROFILE ?? env.HOME ?? "").trim();
-	return home ? join(home, ".local", "state", "billion-context") : undefined;
-}
-
 export interface WorkerSpawnInput {
 	/** 完整 spawn 参数（cli + agent args）；permission flag 插在这串的最前面 */
 	args: string[];
@@ -714,10 +683,6 @@ export function buildWorkerSpawn(input: WorkerSpawnInput, spawnOpts: { nodePermi
 	// （`npm view` 直接失败，worker 只能自己清 NODE_OPTIONS 绕）。
 	// 指到 taskDir 下：权限面不扩大，缓存随任务目录一起清掉。
 	if (taskDir) env.NPM_CONFIG_CACHE = join(taskDir, ".npm-cache");
-	// billion-context 的会话库默认落 %USERPROFILE%/.local/share，permission model 不允许写；
-	// 指到 taskDir 下：子代理自己的 ACP 状态随任务目录清掉，也不与父会话的库抢锁。
-	// 显式设置的 BILI_SESSIONS_DIR 优先（继承父进程 env）。
-	if (taskDir && !env.BILI_SESSIONS_DIR) env.BILI_SESSIONS_DIR = join(taskDir, "bili-sessions");
 	// net-gate：父进程 resolveNetSpawn 把闸门脚本绝对路径写进 env，这里只负责挂 preload。
 	// 走 NODE_OPTIONS 是为了让 Node 后代（worker_threads / fork / node --test）一并继承；
 	// 非 Node 子进程不认这个选项，也就拦不住（边界见 net-gate.cjs 头注释）。
@@ -763,15 +728,11 @@ export function buildWorkerSpawn(input: WorkerSpawnInput, spawnOpts: { nodePermi
 			agentStateDirOf(env),
 			// pi-lens 的状态目录：不给写就等于让它在 worker 里半瘫，且可能主动 exit=7（见 lensHomeDir）
 			lensHomeDir(env) ?? "",
-			// billion-context 的数据目录：MITM 根证书写在这里，缺了 proxy 起不来（见 biliDataDir）
-			biliDataDir(env) ?? "",
-			// bili 的实例登记/日志/端口 zone：写不了会被 launcher 当成陌生进程，反复 spawn（见 biliStateDir）
-			biliStateDir(env) ?? "",
+			// context-manager 的溢出文件落 os.tmpdir()/context-manager：worker 的 TEMP 已指到 taskDir/tmp，
+			// 只读角色用宿主 TEMP，两者都在上方白名单里。
 			// 用户在 subagent.json 里显式放开的目录（含子树）。只进进程级白名单；
 			// sandbox 的 tool_call 写根仍由 worktree/taskDir 决定。
 			...(input.writeRoots ?? []),
-			// ACP decompress 自动落盘 0.1.216 起改 os.tmpdir()（acp-decompress-<id>-<uuid>.txt），已由上面 TEMP/TMP 覆盖；
-			// 旧的 ~/.cache/pi/acp-decompress 已无写方（acp-session-cleanup 同时退休），2026-11-28 移除白名单
 		]),
 	];
 	// Node 22 的自动继承直接用空格拼接 execArgv，会拆坏带空格的路径。

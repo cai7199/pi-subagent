@@ -112,7 +112,7 @@ export const taskBriefSchema = Type.Object(
 				// 曾经写成 1，代价是派发方想显式声明「这次没锚点」时被整轮拒收，
 				// 而报错只说 "expected at least 1 items"，不教它该省略——一次白跑的派发。
 				minItems: 0,
-				description: "file:line anchors (file, file:line or file:line-line) — each saves an exploration round.",
+				description: "file:line anchors only (file, file:line or file:line-line; no prose/descriptions) — each saves an exploration round.",
 			}),
 		),
 		paths: Type.Optional(
@@ -254,6 +254,18 @@ export function startEntryPath(entry: string): string {
 	return entry.replace(/:\d+(?:-\d+)?$/, "");
 }
 
+/** 条目是否像“存在路径 + 空格后的说明”；只用于把拒收文案说得更具体，不改变严格拒收语义。 */
+function looksLikePathWithProse(entry: string, baseCwd: string): boolean {
+	const trimmed = entry.trim();
+	const head = trimmed.split(/\s+/, 1)[0] ?? "";
+	if (head.length === 0 || head === trimmed) return false;
+	try {
+		return existsSync(resolve(baseCwd, startEntryPath(head)));
+	} catch {
+		return false;
+	}
+}
+
 /**
  * 派发前校验 brief.start：相对基准是子代理的 cwd（不是仓库根），所以路径写错时
  * 子代理会在错的树里白找一分钟。条目是纯路径或带行号后缀（:12 / :12-34），
@@ -270,6 +282,10 @@ export function checkBriefPaths(brief: TaskBrief | undefined, baseCwd: string): 
 		}
 	});
 	if (missing.length < paths.length) return undefined;
+	const proseLike = paths.filter((entry) => missing.includes(entry) && looksLikePathWithProse(entry, baseCwd));
+	if (proseLike.length > 0) {
+		return `brief.start entries must be pure paths (optionally :line or :line-line), no descriptions: ${proseLike.map((entry) => `"${entry}"`).join(", ")} — keep only the path and move the description to scope/context; none of brief.start exists under ${baseCwd} (${missing.join(", ")})`;
+	}
 	return `none of brief.start exists under ${baseCwd} (${missing.join(", ")}) — each entry is a file path, optionally with a :line or :line-line suffix (line numbers are ignored by this check); relative entries resolve against the subagent's cwd, not the repository root`;
 }
 
@@ -822,7 +838,19 @@ export const SUBAGENT_TOOL_PROMPT_SNIPPET = "Dispatch a background subagent with
 export const SUBAGENT_OPS_PROMPT_SNIPPET = "Manage subagents: status, stop, restart, answer, merge a diff, or discard";
 
 /** 「别轮询」：回执靠 triggerTurn 推送，不要忙等；没活就停——subagentToolDescription 与派发回执（index.ts）都引它 */
-export const NO_POLL_TEXT = "results arrive later — no sleep: work if there is work, else end the turn";
+export const NO_POLL_TEXT = "results arrive later — no polling status, no sleep: work if there is work, else end the turn";
+
+/**
+ * codemode 命名空间：catalog 只占一行（每轮都在提示词前缀里）。
+ * description/instructions 必须是常量——不随 roster、任务数或状态变，否则每轮重写前缀；
+ * 动态的 roster/issue 仍留在 subagentToolDescription（api 时才取）。
+ */
+export const SUBAGENT_NAMESPACE = {
+	name: "subagent",
+	description: "Dispatch background subagents (each its own context window) and manage their tasks.",
+	instructions:
+		"Call with tools.subagent {tasks} — dispatch directly: an unknown agent name is rejected with the available list. Manage with tools.subagent_ops {op}. `return await api('subagent')` (a codemode script global) opens the live roster and both tools' docs. Brief is frozen at dispatch — inline interfaces; `paths` = task write boundary + merge default scope.",
+};
 
 export function subagentToolDescription(rosterText: string, issueText: string): string {
 	return `Dispatch background subagents: each runs in its own process with a fresh context, and returns a taskId immediately; ${NO_POLL_TEXT}. Act on the summary; open files only when you need detail.\n\nAgents:\n${rosterText}${issueText}`;
@@ -830,7 +858,7 @@ export function subagentToolDescription(rosterText: string, issueText: string): 
 
 export function subagentPromptGuidelines(maxRunning: number): string[] {
 	return [
-		"You are the orchestrator: no progress check-in — keep going; stop only for ambiguity, an irreversible step, or the review gate. Delegate what needs its own context or runs in parallel.",
+		"You are the orchestrator: own the outcome and delegate without being told — investigation, reviews, and self-contained changes go to a subagent now; keep only coordination and quick lookups yourself. No progress check-in — keep going; stop only for ambiguity, an irreversible step, or the review gate.",
 		"On a user message, whenever it arrives: answer what it asks and do what it says, then act — one line on your reading only when the ask is unclear; no approval wait for reversible steps.",
 		// 扫全表不靠常驻规矩推：命中词表时 `<skill-hint>` 已经点名并给了路径，没命中才调 `search_skills`。
 		// 常驻那一行只说「别手搓」，不点到“清单”二字——否则它每轮都在招唤一次全表分析。
@@ -838,12 +866,11 @@ export function subagentPromptGuidelines(maxRunning: number): string[] {
 		"Code ships with its tests; docs only when the brief asks; unrelated edits get their own task; one acceptance command per task.",
 		// 「tracked (`git ls-files`)」旧说法与实现对不上：checkBriefPaths 只查 brief.start 是否存在，不看 paths、不判 tracked；
 		// worktree.ts 反而用 `git ls-files --others --exclude-standard` 把未跟踪文件带回来。改成它真正想说的效果（写盘边界 + merge 默认范围）。
-		"A brief is frozen at dispatch — inline any interface; `paths` is the worker's write boundary and merge's default scope.",
 		"Dispatch from a clean checkout — uncommitted tracked edits seed the worker's tree.",
-		`At most ${maxRunning} run at once; extra tasks queue and start automatically — dispatch independent tasks together in one message, do not serialise; same files or shared state one at a time after fixing the interface.`,
+		`At most ${maxRunning} run at once; extra tasks queue and start automatically — batch independent tasks, serialise same-file/shared-state work.`,
 		"Never re-search what an explorer is finding; a result is done only after you checked its diff or file:line evidence.",
 		"Off track: right direction → `resume` with a note; wrong → `drop` and re-dispatch a narrower brief.",
-		"Review gate on `needs_review`: `required` → a reviewer on the kept branch before merging. `request_changes` → merge the kept branch, then fix it yourself when fix_in_main is `yes`, else dispatch a worker whose brief carries the reviewer's findings. A finding is fixed or refuted with evidence — never silently dropped.",
+		"Review gate: `needs_review=required` → reviewer on the kept branch before merge; `request_changes` → merge the kept branch, then fix in main when fix_in_main is `yes`, else dispatch a worker whose brief carries the reviewer's findings. Never drop a finding without evidence.",
 	];
 }
 
@@ -857,7 +884,7 @@ export const SHORTCUT_F2_DESCRIPTION = "View subagents (overlay)";
 export const SUBAGENTS_COMMAND_DESCRIPTION = "View the live subagent transcript";
 
 export const SUBAGENT_OPS_DESCRIPTION =
-	"Subagent ops, one per call. status: list this session's tasks — finished ones stay listed. interrupt: stop a queued or running task; worktree and branch stay. resume: revive a task in `aborted`, `fail` or `timeout`; a live one is restarted without a separate interrupt; `done` cannot resume — dispatch new; omit taskId to list; note appends an instruction. reply: answer the task's pending question. merge: apply the worker's diff, or selected paths, to this checkout (no commit). drop: kill and discard a task in any state.";
+	"Subagent ops, one per call. status: snapshot of this session's tasks — finished ones stay listed; never poll (results are pushed). interrupt: stop a queued or running task; worktree and branch stay. resume: revive a task in `aborted`, `fail` or `timeout`; a live one is restarted without a separate interrupt; `done` cannot resume — dispatch new; omit taskId to list; note appends an instruction. reply: answer the task's pending question. merge: apply the worker's diff, or selected paths, to this checkout (no commit). drop: kill and discard a task in any state.";
 export const PARAM_OPS_OP = "Which op: status / interrupt / resume / reply / merge / drop.";
 export const PARAM_OPS_TASK_ID =
 	"Task id; a unique short form is enough (`2-c939` for `t2-c939`). Required for interrupt, reply, merge, drop — omit for resume to list resumable tasks.";
@@ -1375,7 +1402,7 @@ const NAV_ANCHORS =
 const CODEMODE_BATCH_READ =
 	"`codemode` reads run in parallel; a throw costs only that call's result.";
 const NAV_AST_LSP =
-	"AST/LSP need `pi_lens_activate_tools`; only for structure or caller tracing.";
+	"AST/LSP (`ast_grep_search`, `ast_grep_outline`, `lsp_navigation`) are codemode calls (`tools.<name>(args)`); only for structure or caller tracing.";
 /** web 家族（web-search.json 的 deferred）与 MCP（mcp.json 的 codemode）都不声明，唯一入口是 codemode 脚本。
  * 只给正路：tool_search 已不装载，未声明的工具模型发不出来，再写一句「不可用」就是噪音。
  * 1.9 起 codemode 段按命名空间列一行，描述固定不再带目录；inlineBudget=0 时没有任何工具声明，
@@ -1388,10 +1415,10 @@ export const BUILTIN_AGENT_SOURCES: Readonly<Record<string, string>> = {
 description: Use when a change is self-contained: one deliverable, clear file scope, and a verifiable acceptance command. Runs in its own git worktree; returns the diff plus verification evidence.
 model: agnes/agnes-3.0-flash
 thinking: high
-tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, pi_lens_activate_tools, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, decompress, search_context, acp_status, acp_cache, office__docx, office__xlsx, office__pptx, office__pdf
-extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guard, prompt-diet, billion-context, subagent-sandbox, cc-safety-net, office
+tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, acp_context, office__docx, office__xlsx, office__pptx, office__pdf
+extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guard, prompt-diet, context-manager, subagent-sandbox, cc-safety-net, office
 # prompt-diet 把挂载的第三方扩展提示词换成我们自己的（纯提示词节流，模型看不出区别）；
-# billion-context（ACP）给子代理自己的历史做压缩，防上下文撑爆——子进程带 --no-extensions，
+# context-manager 给子代理自己的历史做压缩（T1/T2/T3 分层折叠），防上下文撑爆——子进程带 --no-extensions，
 # 不在这里点名就装不上；
 # 不带 skill-latch：子代理的「用户文字」是冻结的 brief，提醒几乎不触发；而 --tools 白名单
 # 又把它的 search_skills 过滤掉，压缩闸门只剩「读了技能正文就再也压不了」这一半。
@@ -1416,7 +1443,7 @@ You do the work in your own git worktree of the caller's repository. The worktre
 
 **Not yours** — installs, publishes, credentials or git writes: one \`ask_parent\`, the parent does it. The uncommitted edits already in the tree belong to the parent — do not revert them.
 
-**Tools** — ${NAV_ANCHORS} ${CODEMODE_BATCH_READ} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. ${navWeb("context7 for API docs")}
+**Tools** — ${NAV_ANCHORS} ${CODEMODE_BATCH_READ} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. pi-lens tools are codemode calls (\`tools.lens_diagnostics(args)\`). ${navWeb("context7 for API docs")}
 
 **Verification** — Run the brief's focused acceptance check from this worktree using its documented runner. A behaviour change ships with its test; that check is where it runs. Report the observed result; do not claim an unrun check passed. Leave baseline/full-suite and explicitly caller-owned checks to the caller. An unrelated failure or missing dependency goes in \`not_covered\`; if it blocks your assigned acceptance, use \`blocked\`. Fix diagnostics caused by this change; do not repair pre-existing diagnostics or explore unrelated failures. A test asserts a value, not that it exists; no test-only method on production classes — depth in the \`test-anti-patterns\` skill. Reproduce a failure before changing code, one hypothesis per attempt: a third failed attempt means the design is wrong — report that in \`blocked_on\`, not a fourth patch.
 
@@ -1425,8 +1452,8 @@ You do the work in your own git worktree of the caller's repository. The worktre
 description: Use for read-type work instead of reading files yourself; returns a summary plus the \`file:line\` coordinates behind it. The shell is read-only; anything that writes goes to the parent agent.
 model: agnes/agnes-3.0-flash
 thinking: medium
-tools: read, ls, grep, find, powershell, codemode, symbol_search, module_report, project_report, read_symbol, read_enclosing, effective_config, lens_diagnostics, ast_grep_search, ast_grep_outline, lsp_navigation, pi_lens_activate_tools, mcp__pi_web_access__*, mcp__context7__*, mcp__deepwiki__*, compress, decompress, search_context, acp_status, acp_cache
-extensions: pi-lens, web-access, prompt-diet, billion-context, builtin:mcp, builtin:codemode, subagent-sandbox, cc-safety-net
+tools: read, ls, grep, find, powershell, codemode, symbol_search, module_report, project_report, read_symbol, read_enclosing, effective_config, lens_diagnostics, ast_grep_search, ast_grep_outline, lsp_navigation, mcp__pi_web_access__*, mcp__context7__*, mcp__deepwiki__*, compress, acp_context
+extensions: pi-lens, web-access, prompt-diet, context-manager, builtin:mcp, builtin:codemode, subagent-sandbox, cc-safety-net
 # 不带 skill-latch：skills: none 让它的通道全成空转（清单空、提醒永不触发、全表返回空、提示行无行可报），
 # 而规矩行照收（约 130B）、工具面还多一个 search_skills——收益为零，代价全在。
 # （2026-11-19 删了压缩闸门，旧理由「读技能文件时冻结压缩」已不成立，只剩上面这些。）
@@ -1441,10 +1468,10 @@ Investigate only what the brief asks; answer in its language.
 
 **Not yours** — tests, builds, installs or git writes: one \`ask_parent\`, the parent does it. The shell is read-only — nothing is written to disk, report files included. \`git -C <repo>\` reads outside the cwd, no \`cd\` needed.
 
-**Wide question** — when the brief asks what exists or where something lives, map before you dig: outline first (directory tree, \`project_report\`, \`module_report\`), then read only the files that decide the answer.
+**Wide question** — when the brief asks what exists or where something lives, map before you dig: outline first (directory tree, or codemode \`tools.project_report\` / \`tools.module_report\`), then read only the files that decide the answer.
 
 **Route by task, smallest window first**
-- ${NAV_ANCHORS} \`module_report\` for an unfamiliar outline; \`effective_config\` for runner/config questions
+- ${NAV_ANCHORS} codemode \`tools.module_report\` for an unfamiliar outline; \`tools.effective_config\` for runner/config questions
 - ${NAV_AST_LSP}
 - ${navWeb("context7 for third-party API docs, deepwiki for how a public repo works")}
 - Local docs → \`read\`; code/docs disagree → trust the code and note the drift in \`caveats\`

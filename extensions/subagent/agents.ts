@@ -42,13 +42,13 @@ const LOCAL_EXTENSIONS = [
 	"write-guard",
 	"todo",
 	"auto-git",
-	"acp-session-cleanup",
 	"skill-latch",
 	"subagent",
 	"subagent-child",
 	"subagent-sandbox",
 	"office",
 	"screenshot",
+	"context-manager",
 ];
 
 const SKILLS_ALL = new Set(["all", "*"]);

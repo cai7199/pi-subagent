@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.15 — 2026-12-24
+
+### Changed
+
+- `subagent` and `subagent_ops` are registered as codemode-only tools in the shared `subagent` namespace, with behavior rules moved to extension-level prompt guidelines; `session_start` drops stale active declarations left by `/reload` in older sessions.
+- Repeated `subagent_ops status` calls are throttled: an unchanged second call within 30 seconds returns a warning, and a third consecutive call without another tool call, run start, or new input is refused with `isError` explaining it is not a tool failure.
+- `brief.start` entries are explicitly pure paths (`file`, `file:line`, `file:line-line`); a path followed by prose is rejected with a message naming the entry and asking to move the description to `scope`/`context`.
+- Agent prompts and built-in allowlists use pi-lens 4.8 codemode tools and `context-manager` (`compress`, `acp_context`) instead of billion-context.
+- Shared path and host helpers align with Pi 1.11 file-tool path resolution and tool-loadout types; billion-context sandbox allowances are removed.
+
 ## 0.1.14 — 2026-12-21
 
 ### Changed

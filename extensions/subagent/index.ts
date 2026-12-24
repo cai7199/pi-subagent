@@ -18,6 +18,8 @@ import { ARTIFACT_INDEX, registerArtifacts } from "../lib/artifacts.ts";
 import { capLedgerLines } from "../lib/ledger.ts";
 import { writeSweepHeartbeat } from "../lib/sweep-heartbeat.ts";
 import { safeRead } from "../lib/safe-read.ts";
+import { registerPromptGuidelines } from "../lib/prompt-guidelines.ts";
+import { dropCodemodeToolsOnSessionStart } from "../lib/active-tools.ts";
 import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktrees, recordSweepEvent, SUBAGENT_SWEEP_LOG } from "./sweep-artifacts.ts";
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
@@ -52,6 +54,7 @@ import {
 	PARAM_TASKS_CWD,
 	PARAM_TASKS_THINKING,
 	SHORTCUT_F2_DESCRIPTION,
+	SUBAGENT_NAMESPACE,
 	SUBAGENT_OPS_DESCRIPTION,
 	SUBAGENT_OPS_PROMPT_SNIPPET,
 	SUBAGENTS_COMMAND_DESCRIPTION,
@@ -174,6 +177,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// 派发权只在主代理：子进程即便意外加载到这个扩展也不注册任何工具/schema。
 	// 主路径是 spawn 时 --no-extensions + 只 -e 声明过的扩展；这条是兜底。
 	if (process.env.PI_SUBAGENT_CHILD === "1") return;
+
+	// L0 行为规则走扩展级注册：工具转 codemode 隐藏后不再声明，工具级 promptGuidelines 不进 <rules>；
+	// 常驻规则（含 MAX_RUNNING 插值）留在扩展级，与旧工具级规则等价且与 --tools 无关。
+	registerPromptGuidelines(pi, "subagent", subagentPromptGuidelines(MAX_RUNNING));
+	// 老会话 /reload 会把转 codemode 前的 direct 工具留在 active 表（继续声明给模型），在 session_start 剔掉。
+	dropCodemodeToolsOnSessionStart(pi, ["subagent", "subagent_ops"]);
 
 	const dir = agentsDir();
 	const loaded = loadAgentRoster(dir);
@@ -929,6 +938,19 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		signalSettled: (rt) => signalSettled(rt),
 		budgetSpan: (rt) => budgetSpan(rt),
 	});
+	// 连续 status 轮询的硬闸：连续计数只在「另一个工具调用 / 新 agent run / 新用户输入」时清零。
+	// codemode 容器本身不算模型意图（它调用的嵌套工具会各自过这个钩子），否则每次查状态都会自己清零。
+	// 嵌套调用带回 parentToolCallId，工具名就是注册名（codemode → executeTool(name)）；
+	// 不是 status 的任何调用（含 subagent 派发与 resume/merge 等其它 op）都把计数清零。
+	pi.on("tool_call", (event) => {
+		if (!event.parentToolCallId && event.toolName === "codemode") return;
+		const input = event.input as { op?: unknown } | undefined;
+		if (event.toolName === "subagent_ops" && input?.op === "status") return;
+		statusOps.resetPollGuard();
+	});
+	pi.on("agent_start", () => statusOps.resetPollGuard());
+	pi.on("input", () => statusOps.resetPollGuard());
+
 	const mergeOp = createMergeOp(statusOps);
 	// 正在被 resume 接手的任务：在此之前已发起的收尾不得再投停止回执（见 finishInjectionIsCurrent）
 	const resuming = new Set<string>();
@@ -1500,9 +1522,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
+		// codemode 命名空间：每轮只见一行 catalog，工具描述与 roster 在 api("subagent") 时才取。
+		exposure: "codemode",
+		namespace: SUBAGENT_NAMESPACE,
 		description: subagentToolDescription(rosterText, issueText),
 		promptSnippet: SUBAGENT_TOOL_PROMPT_SNIPPET,
-		promptGuidelines: subagentPromptGuidelines(MAX_RUNNING),
 		outputSchema: SUBAGENT_OUTPUT_SCHEMA,
 		parameters: Type.Object({
 			// 双重编码兜底（lib/tool-params.ts）：部分 provider 把 tasks 整个 JSON.stringify 成字符串——pi 原生层
@@ -1545,6 +1569,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "subagent_ops",
 		label: "Subagent ops",
+		exposure: "codemode",
+		namespace: SUBAGENT_NAMESPACE,
 		description: SUBAGENT_OPS_DESCRIPTION,
 		promptSnippet: SUBAGENT_OPS_PROMPT_SNIPPET,
 		outputSchema: SUBAGENT_OUTPUT_SCHEMA,
