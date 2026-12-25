@@ -11,6 +11,7 @@
  *   readPath           按 1.11 readCandidates 顺序试候选，取第一个存在的路径
  */
 import { lstatSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandTilde } from "./paths.ts";
@@ -37,7 +38,7 @@ export function toolPath(input: unknown, cwd: string): string {
  * 原样拼写 -> 变体（AM/PM 窄不换行空格 U+202F、NFD、弯引号 U+2019）
  * -> 再把 Unicode 空格（U+00A0、U+2000–U+200A、U+202F、U+205F、U+3000）换成 ASCII 空格后的同一组变体。
  */
-export function readPath(input: unknown, cwd: string): string {
+function readPathCandidates(input: unknown, cwd: string): { fallback: string; candidates: string[] } {
 	const fallback = toolPath(input, cwd);
 	const raw = input as string;
 	const baseDir = normalizeToolPath(cwd);
@@ -51,12 +52,35 @@ export function readPath(input: unknown, cwd: string): string {
 	// 只变“模型写下的那段拼写”，不把 cwd 一起换空格（Pi 1.11 readCandidates 同样只变 given spelling）。
 	const seed = raw.startsWith("file://") ? fileURLToPath(raw) : raw;
 	const seen = new Set<string>();
+	const candidates: string[] = [];
 	for (const spelling of [...variants(seed), ...variants(seed.replace(UNICODE_SPACES, " "))]) {
 		const candidate = resolve(baseDir, normalizeToolPath(spelling));
 		if (seen.has(candidate)) continue;
 		seen.add(candidate);
+		candidates.push(candidate);
+	}
+	return { fallback, candidates };
+}
+
+export function readPath(input: unknown, cwd: string): string {
+	const { fallback, candidates } = readPathCandidates(input, cwd);
+	for (const candidate of candidates) {
 		try {
 			lstatSync(candidate);
+			return candidate;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return candidate;
+		}
+	}
+	return fallback;
+}
+
+/** 异步版 readPath：语义与 readPath 一致，用于 tool_result 等异步钩子，避免同步 lstat。 */
+export async function readPathAsync(input: unknown, cwd: string): Promise<string> {
+	const { fallback, candidates } = readPathCandidates(input, cwd);
+	for (const candidate of candidates) {
+		try {
+			await lstat(candidate);
 			return candidate;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return candidate;

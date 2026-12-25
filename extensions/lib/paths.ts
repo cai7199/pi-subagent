@@ -10,6 +10,7 @@
  *   expandTilde     只做 ~ 展开，供 normalizeToolPath 复用
  */
 import { existsSync, realpathSync } from "node:fs";
+import { access, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
@@ -23,6 +24,20 @@ export function pathKey(input: string): string {
 		// 路径（尾部）尚不存在时：realpath 会整条失败、留下表面路径，
 		// 预建的 junction 就能借此绕开 inside()。改走缺失尾段的锚定解析。
 		value = resolveMissingTail(absolute);
+	}
+	const root = parse(value).root;
+	const trimmed = value.length > root.length ? value.replace(/[\\/]+$/, "") : value;
+	return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+/** 异步版 pathKey：语义与 pathKey 一致，用于异步工具钩子的热路径，避免同步 realpath/access。 */
+export async function pathKeyAsync(input: string): Promise<string> {
+	const absolute = resolve(input);
+	let value: string;
+	try {
+		value = await realpath(absolute);
+	} catch {
+		value = await resolveMissingTailAsync(absolute);
 	}
 	const root = parse(value).root;
 	const trimmed = value.length > root.length ? value.replace(/[\\/]+$/, "") : value;
@@ -45,6 +60,28 @@ function resolveMissingTail(absolute: string): string {
 	let anchored = cursor;
 	try {
 		anchored = realpathSync.native(cursor);
+	} catch {
+		/* 祖先解析也失败（权限等）时退回表面路径，不劣于旧行为 */
+	}
+	return missing.length > 0 ? join(anchored, ...missing) : anchored;
+}
+
+async function resolveMissingTailAsync(absolute: string): Promise<string> {
+	const root = parse(absolute).root;
+	const missing: string[] = [];
+	let cursor = absolute;
+	while (cursor.length > root.length) {
+		try {
+			await access(cursor);
+			break;
+		} catch {
+			missing.unshift(basename(cursor));
+			cursor = dirname(cursor);
+		}
+	}
+	let anchored = cursor;
+	try {
+		anchored = await realpath(cursor);
 	} catch {
 		/* 祖先解析也失败（权限等）时退回表面路径，不劣于旧行为 */
 	}
