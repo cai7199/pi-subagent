@@ -7,6 +7,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { access } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -18,7 +19,7 @@ import { isLowPrivFallback, lowPrivConfigFromEnv, prepareLowPrivSpawn, type LowP
 import { readSubagentConfig } from "./config.ts";
 import { SUBAGENT_ENV_KEY } from "../lib/identity.ts";
 import { NET_ENV } from "./net-policy.ts";
-import { looksLikeReusedPid, processStartTimeMs } from "./state.ts";
+import { killTreeByPidAsync, looksLikeReusedPid, processStartTimeMs } from "./state.ts";
 import type { TaskIsolation } from "./types.ts";
 
 /**
@@ -218,26 +219,58 @@ class ChildHandle extends EventEmitter {
 	}
 
 	/** The bridge creates this parent-owned marker once the target starts.
-	 * No task prompt has been sent while dispatch is waiting for this decision. */
+	 * No task prompt has been sent while dispatch is waiting for this decision.
+	 * 异步轮询：不阻塞主事件循环（access 走 fs/promises，35ms 间隔+90s 截止与旧版同节奏）。 */
 	private awaitNativeStart(marker: string): Promise<string | undefined> {
 		return new Promise((resolveStart) => {
 			const child = this.child;
+			let settled = false;
+			let pollTimer: ReturnType<typeof setTimeout> | undefined;
+			let deadline: ReturnType<typeof setTimeout> | undefined;
+			const markerExists = async (): Promise<boolean> => {
+				try {
+					await access(marker);
+					return true;
+				} catch {
+					return false;
+				}
+			};
 			const finish = (reason?: string) => {
-				clearInterval(interval);
-				clearTimeout(deadline);
+				if (settled) return;
+				settled = true;
+				if (pollTimer !== undefined) clearTimeout(pollTimer);
+				if (deadline !== undefined) clearTimeout(deadline);
 				child.off("exit", stopped);
 				child.off("error", failed);
 				resolveStart(reason);
 			};
 			const stopped = (code: number | null) => {
-				if (existsSync(marker)) finish();
-				else finish(this.stderrTail.trim() || "ACL bridge stopped before launching Pi (exit " + code + ")");
+				void markerExists().then((exists) => {
+					if (exists) finish();
+					else finish(this.stderrTail.trim() || "ACL bridge stopped before launching Pi (exit " + code + ")");
+				});
 			};
 			const failed = (err: Error) => finish(err.message);
-			const interval = setInterval(() => { if (existsSync(marker)) finish(); }, 35);
-			const deadline = setTimeout(() => {
-				if (existsSync(marker)) finish();
-				else child.kill(); // wait for exit before selecting the command guard
+			const poll = async (): Promise<void> => {
+				if (settled) return;
+				if (await markerExists()) {
+					finish();
+					return;
+				}
+				if (settled) return;
+				pollTimer = setTimeout(() => void poll(), 35);
+			};
+			pollTimer = setTimeout(() => void poll(), 35);
+			deadline = setTimeout(() => {
+				if (settled) return;
+				void markerExists().then((exists) => {
+					if (exists) {
+						finish();
+						return;
+					}
+					if (settled) return;
+					child.kill(); // wait for exit before selecting the command guard
+				});
 			}, 90000);
 			child.once("exit", stopped);
 			child.once("error", failed);
@@ -438,10 +471,23 @@ class ChildHandle extends EventEmitter {
 			new Promise<"timeout">((resolveTimeout) => setTimeout(() => resolveTimeout("timeout"), graceMs)),
 		]);
 		if (exited === "timeout") {
-			this.killTree();
+			await this.killTreeAsync();
 			await Promise.race([this.exited, new Promise((r) => setTimeout(r, 2_000))]);
 		}
 		return this.exitCode;
+	}
+
+	/** 异步杀进程树（close 等 async 路径用，不阻塞事件循环） */
+	private async killTreeAsync(): Promise<void> {
+		if (!this.pid) {
+			try {
+				this.child.kill("SIGKILL");
+			} catch {
+				/* ignore */
+			}
+			return;
+		}
+		await killTreeByPidAsync(this.pid, this.ownerStartedAtMs);
 	}
 
 	/** 同步杀进程树（父进程退出时也能用） */

@@ -276,8 +276,13 @@ export class WatchOverlay {
 	/** 折行后的视图行：render 与滚动上限必须共用同一份，否则长行折行后滚不到底 */
 	private wrapCache: { key: string; lines: { text: string; color?: ThemeColor }[] } | undefined;
 
-	/** brief 内容签名（FNV-1a）：长度不变内容变时（会话切换）旧键只看 length 会复用过期折行 */
+	/** brief 内容签名（FNV-1a）：长度不变内容变时（会话切换）旧键只看 length 会复用过期折行；
+	 *  同一份 briefLines 在相邻帧/按键间复用签名结果（每轮 reload 会换新数组）。 */
+	private briefSigCache?: { lines: string[]; length: number; sig: number };
 	private briefSig(): number {
+		if (this.briefSigCache && this.briefSigCache.lines === this.briefLines && this.briefSigCache.length === this.briefLines.length) {
+			return this.briefSigCache.sig;
+		}
 		let hash = 0x811c9dc5;
 		for (const line of this.briefLines) {
 			for (let i = 0; i < line.length; i += 1) {
@@ -287,7 +292,9 @@ export class WatchOverlay {
 			hash ^= 0x0a; // 换行也参与签名，避免隔行拼接的碰撞
 			hash = Math.imul(hash, 0x01000193);
 		}
-		return hash >>> 0;
+		const sig = hash >>> 0;
+		this.briefSigCache = { lines: this.briefLines, length: this.briefLines.length, sig };
+		return sig;
 	}
 
 	private wrappedDetail(inner: number): { text: string; color?: ThemeColor }[] {

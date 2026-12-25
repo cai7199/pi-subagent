@@ -12,6 +12,7 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { subagentName } from "../lib/identity.ts";
@@ -229,10 +230,15 @@ export default function subagentChildExtension(pi: {
 			const deadline = startedAt + ASK_TIMEOUT_MS;
 			while (Date.now() < deadline) {
 				await sleep(ASK_POLL_MS);
-				if (!existsSync(answerFile)) continue;
+				let raw: string;
+				try {
+					raw = await readFile(answerFile, "utf8");
+				} catch {
+					continue; // 还没写/读不到
+				}
 				let answer = "";
 				try {
-					const parsed = JSON.parse(readFileSync(answerFile, "utf8")) as { answer?: unknown };
+					const parsed = JSON.parse(raw) as { answer?: unknown };
 					answer = typeof parsed.answer === "string" ? parsed.answer : JSON.stringify(parsed.answer ?? "");
 				} catch {
 					continue; // 半截文件，下一轮再读

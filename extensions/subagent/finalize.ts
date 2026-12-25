@@ -133,12 +133,17 @@ export function createFinalize(h: FinalizeHost) {
 				settleReportPayload(paths);
 				return readJsonFile<Record<string, unknown>>(paths.reportJson);
 			})();
+			// 同一轮 patch.diff 只解析一次：report.md 重写与随后的回执（files/prompts/outside）共用这份结果。
+			let changes: ReturnType<typeof patchChanges> | undefined;
+			const changesForReport = (): ReturnType<typeof patchChanges> => {
+				if (changes === undefined) changes = patch?.patchFile ? patchChanges(patch.patchFile) : [];
+				return changes;
+			};
 			// 子侧写 report.md 时 patch.diff 尚未导出（## Changes 只能写 (none)）；补丁导出后按机械解析结果重写，
 			// 档案用途全量不截断。重写失败不拖收尾（report.json 已是权威落盘）
 			if (report) {
 				try {
-					const changes = patch?.patchFile ? patchChanges(patch.patchFile) : [];
-					writeFileSync(paths.reportMd, renderReportMarkdown(rt.meta.spec.agent, report, changes), "utf8");
+					writeFileSync(paths.reportMd, renderReportMarkdown(rt.meta.spec.agent, report, changesForReport()), "utf8");
 				} catch {
 					/* ignore */
 				}
@@ -154,7 +159,7 @@ export function createFinalize(h: FinalizeHost) {
 					try {
 						const queued = h.injector.queue(
 							customTypeOf(rt.meta.spec.agent),
-							renderInjection(rt, state, elapsed, paths, patch, report),
+							renderInjection(rt, state, elapsed, paths, patch, report, changes),
 						);
 						void queued
 							.then(() => {

@@ -6,7 +6,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "../lib/host.ts";
@@ -78,7 +79,6 @@ import {
 	isProcessAlive,
 	looksLikeReusedPid,
 	nextRunId,
-	readJson as readJsonFile,
 	readIndex,
 	readMeta,
 	readOwnerLock,
@@ -106,6 +106,7 @@ import { createRecover } from "./recover.ts";
 import { createDispatch } from "./dispatch.ts";
 import { createFinalize } from "./finalize.ts";
 import { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, formatElapsed, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
+import { MAX_RETAINED_TASKS, pickEvictableTaskIds } from "./retention.ts";
 export { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines } from "./task-utils.ts";
 import { WIDGET_KEY, renderWidget, rightText, type Paint } from "./widget.ts";
 import { bindStatusRowChange, hasStatusRowConsumer, setRightText } from "../lib/status-row.ts";
@@ -114,6 +115,7 @@ export { stoppedHeader } from "./subagent-panel.ts";
 import { changedFilesBetween, createWorktree, coversPath, detectWipedInBranch, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, mergeWorktree, reclaimFinishedTasks, reclaimWorktree, readSeedSize, selectPatchPaths, validateWorktreeGitPointer } from "./worktree.ts";
 import { indexRoots, sweepMergedBranches, trackSweep } from "./sweep.ts";
 import { pruneTaskBranches, renderPrunePrompt } from "./prune.ts";
+import { createWorkspacePresence } from "./presence.ts";
 export { drainStartupSweep, sweepMergedBranches } from "./sweep.ts";
 export { renderPrunePrompt, renderPruneSummary } from "./prune.ts";
 
@@ -186,6 +188,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 	const dir = agentsDir();
 	const loaded = loadAgentRoster(dir);
+	const workspacePresence = createWorkspacePresence();
+	pi.on("before_agent_start", () => workspacePresence.beforeAgentStart());
 	const tasks = new Map<string, TaskRuntime>();
 	const order: string[] = [];
 	const queue: string[] = [];
@@ -863,32 +867,45 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	async function pickUpQuestion(taskDir: string): Promise<{ n: number; question: string; at: string } | undefined> {
 		const deadline = Date.now() + QUESTION_PICKUP_MS;
 		while (Date.now() < deadline) {
-			const found = newestQuestion(taskDir);
+			const found = await newestQuestion(taskDir);
 			if (found) return found;
 			await new Promise((done) => setTimeout(done, 100));
 		}
 		return undefined;
 	}
 
-	function newestQuestion(taskDir: string): { n: number; question: string; at: string } | undefined {
+	/** 异步扫最新提问文件（ask_parent 的父侧等待不能每 100ms 同步扫目录/读文件堵事件循环）。 */
+	async function newestQuestion(taskDir: string): Promise<{ n: number; question: string; at: string } | undefined> {
 		try {
-			let best: { n: number; question: string; at: string } | undefined;
-			const qa = join(taskDir, "qa");
-			const files = [taskDir, ...(existsSync(qa) ? [qa] : [])].flatMap((dir) => readdirSync(dir).map((name) => ({ dir, name })));
-			for (const { dir, name } of files) {
-				const hit = QUESTION_FILE_RE.exec(name);
-				if (!hit) continue;
-				const n = Number(hit[1]);
-				if (best && n <= best.n) continue;
-				const parsed = readJsonFile<{ question?: unknown; at?: unknown }>(join(dir, name));
-				if (!parsed || typeof parsed.question !== "string") continue;
-				best = {
-					n,
-					question: parsed.question,
-					at: typeof parsed.at === "string" ? parsed.at : new Date().toISOString(),
-				};
+			const dirs = [taskDir, join(taskDir, "qa")];
+			const candidates: Array<{ dir: string; name: string; n: number }> = [];
+			for (const dir of dirs) {
+				let names: string[] = [];
+				try {
+					names = await readdir(dir);
+				} catch {
+					continue;
+				}
+				for (const name of names) {
+					const hit = QUESTION_FILE_RE.exec(name);
+					if (hit) candidates.push({ dir, name, n: Number(hit[1]) });
+				}
 			}
-			return best;
+			candidates.sort((a, b) => b.n - a.n);
+			for (const { dir, name, n } of candidates) {
+				try {
+					const parsed = JSON.parse(await readFile(join(dir, name), "utf8")) as { question?: unknown; at?: unknown };
+					if (!parsed || typeof parsed.question !== "string") continue;
+					return {
+						n,
+						question: parsed.question,
+						at: typeof parsed.at === "string" ? parsed.at : new Date().toISOString(),
+					};
+				} catch {
+					/* 半截/坏文件：继续找下一份 */
+				}
+			}
+			return undefined;
 		} catch {
 			return undefined;
 		}
@@ -1384,6 +1401,34 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	const globals = globalThis as unknown as Record<string, { stop?: () => void } | undefined>;
 	globals[TICKER]?.stop?.();
 
+	/**
+	 * 终态任务的内存上限：活跃/未投递/收尾中/注入中/续跑中的不动；超上限先淘汰最老的已投递终态 runtime。
+	 * 任务目录、meta、index 行仍在盘上，subagent_ops(resume/drop) 与本进程状态查询仍可按 id 重新落回磁盘路径。
+	 */
+	function pruneRetainedTasks(): void {
+		const protectedIds = new Set<string>([...handles.keys(), ...finalizing.keys(), ...injectionQueuedTaskIds, ...resuming]);
+		const evict = pickEvictableTaskIds(order, tasks, { maxRetained: MAX_RETAINED_TASKS, protectedIds });
+		if (evict.length === 0) return;
+		const evictSet = new Set(evict);
+		for (const taskId of evict) {
+			const scratch = sinks.get(taskId);
+			if (scratch) {
+				// 丢弃未写日志，防止晚到 flush 给已离开任务表的任务继续写文件；issued 保留（目录还在盘上，防本进程重发同号）
+				scratch.out.clear();
+				scratch.err.clear();
+			}
+			sinks.delete(taskId);
+			lastMetaWrite.delete(taskId);
+			fallbackNoticeShown.delete(taskId);
+			tasks.delete(taskId);
+		}
+		for (let i = order.length - 1; i >= 0; i -= 1) {
+			if (evictSet.has(order[i]!)) order.splice(i, 1);
+		}
+		bumpWatch();
+		emitBusy();
+	}
+
 	const tick = setInterval(() => {
 		for (const id of order) {
 			const rt = tasks.get(id);
@@ -1409,6 +1454,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			persist(rt);
 		}
 		flushLogs();
+		pruneRetainedTasks();
 		refreshWidget();
 	}, TICK_MS);
 	tick.unref?.();
@@ -1442,7 +1488,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		markAndKillAll("interrupted: pi exited before the task finished");
 	};
 	process.on("exit", onProcessExit);
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
 		process.off("exit", onProcessExit);
 		releaseStatusRowChange();
 		unmountSelfWidget();
@@ -1454,6 +1500,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			if (rt.finalTimer) clearTimeout(rt.finalTimer);
 		}
 		killAll();
+		await workspacePresence.sessionShutdown();
 	});
 
 	// ── 工具 ──────────────────────────────────────────────────────
@@ -1627,14 +1674,19 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// ── 崩溃恢复（task-04） ──────────────────────────────────────
 
 
-	/** 用户手动触发入口（command，不是 tool）：与 session_start 同一套判据，外会话窗口同走账本轮转 */
+	/**
+	 * 用户手动触发入口（command，不是 tool）：与 session_start 同一套判据，但**全量**扫描账本里的外会话根。
+	 * 启动巡检为了不阻塞开机按 cursor 轮转取窗口；手动命令若也只看一个窗口，会漏掉窗口外那些
+	 * 刚在开机摘要里被点名的分支（提示 3 条、/subagent-prune 却说 nothing needs a decision）。
+	 * 手动命令不传 cursorFile：既扫全量，也不扰动启动巡检的轮转位置。
+	 */
 	async function runPrune(ctx: ExtensionContext): Promise<void> {
 		const scope = ensureScope(ctx);
 		const agentBase = agentDir();
 		const foreign = await foreignSessionRoots({
 			indexFile: join(agentBase, ARTIFACT_INDEX),
 			current: scopeRoots(scope),
-			cursorFile: join(agentBase, "subagent-reclaim-cursor.json"),
+			limit: Number.MAX_SAFE_INTEGER,
 		});
 		const own = scopeRoots(scope);
 		const roots = [...new Set([...own, ...foreign.flatMap((fr) => indexRoots(fr))])];
@@ -1658,6 +1710,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		} catch {
 			/* 恢复失败不该拖死启动 */
 		}
+		pruneRetainedTasks();
 		// 恢复完就把“还有几个在跑”重新公布一次：/reload 后新实例从 0 起步，而盘上未终态的任务
 		// 已经恢复进 tasks（下表）——不广播的话，消费者（todo）会一直以为空闲，拿“等待期不催收”
 		// 这份保护当不存在。
@@ -1755,6 +1808,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		// 之后所有 refreshWidget(undefined) 都在“没有 ui”上提前返回，widget 永远挂不回来。
 		// 用 force 清一次上一任留下的右侧文本与自挂 key；具体走哪条路由 refreshWidget 动态探测。
 		refreshWidget(ctx.ui, true);
+		try {
+			await workspacePresence.sessionStart(ctx);
+		} catch {
+			/* 工作区感知是旁路，不阻塞启动 */
+		}
 	});
 
 	// 名册坏文件提醒一次

@@ -34,7 +34,7 @@ export interface ResumeHost {
 	persist: (rt: TaskRuntime) => void;
 	pump: () => void;
 	refreshWidget: (ui: ExtensionContext["ui"], force?: boolean) => void;
-	newestQuestion: (dir: string) => { n: number; question: string; at: string } | undefined;
+	newestQuestion: (dir: string) => Promise<{ n: number; question: string; at: string } | undefined>;
 }
 
 export function createResumeOps(host: ResumeHost) {
@@ -190,7 +190,7 @@ export function createResumeOps(host: ResumeHost) {
 		if (!pending) {
 			// 子代理超时后会继续干活，父侧在那时就清了 pending（clearAsking）——迟到的答复正好落在这一支上，
 			// 仍要说清「没送到」和之后怎么转向，不能只回一句「没有待答问题」。
-			const last = host.newestQuestion(found.dir);
+			const last = await host.newestQuestion(found.dir);
 			if (last && qaTimedOut(found.dir, last.n)) return out(timedOutReply(taskId, last.n, last.question), true);
 			return out(`${taskId} has no pending question (state=${found.meta.state})`, true);
 		}

@@ -516,6 +516,46 @@ export async function processStartTimeMsAsync(pid: number): Promise<number | nul
 	return out === null ? null : probe.parse(out);
 }
 
+/**
+ * 异步杀进程树（async 路径用：close()/启动孤儿回收）；exit/session_shutdown 只能同步时仍走 rpc.killTreeByPid。
+ * 与同步版同判据：给了 startedAtMs 就先异步复验 PID 归属；Win 用异步 taskkill，POSIX 杀进程组。
+ */
+export async function killTreeByPidAsync(
+	pid: number,
+	startedAtMs?: number,
+	kill?: (pidToKill: number) => void,
+): Promise<void> {
+	if (!Number.isInteger(pid) || pid <= 0) return;
+	if (
+		typeof startedAtMs === "number" &&
+		Number.isFinite(startedAtMs) &&
+		looksLikeReusedPid(new Date(startedAtMs).toISOString(), await processStartTimeMsAsync(pid))
+	) {
+		return;
+	}
+	if (kill) {
+		kill(pid);
+		return;
+	}
+	if (process.platform === "win32") {
+		await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+			encoding: "utf8",
+			timeout: 10_000,
+			windowsHide: true,
+		}).catch(() => undefined);
+		return;
+	}
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			/* 已经没了 */
+		}
+	}
+}
+
 /** 进程创建时间比 owner 锁晚得太多 → 这个 pid 已经被别的进程复用了。
  *  真孩子只会在锁写完之后（或同一秒）出生，所以给 2 分钟宽松窗口盖住时钟偏差与启动耗时。 */
 export function looksLikeReusedPid(startedAt: string, bornMs: number | null): boolean {
@@ -574,6 +614,16 @@ export function writeIndex(root: string, tasks: TaskMeta[]): void {
 	writeJson(join(root, "index.json"), {
 		updatedAt: new Date().toISOString(),
 		tasks: tasks.map(indexRowOf),
+	});
+}
+
+/** 账本行未变时不重写 index.json（ticker 的 token 变化不参与索引行，避免每秒空转 temp+rename）。 */
+function writeIndexRowsIfChanged(root: string, rows: readonly unknown[]): void {
+	const existing = readIndexRaw(root);
+	if (existing.length === rows.length && JSON.stringify(existing) === JSON.stringify(rows)) return;
+	writeJson(join(root, "index.json"), {
+		updatedAt: new Date().toISOString(),
+		tasks: rows,
 	});
 }
 
@@ -652,10 +702,7 @@ export function writeIndexGrouped(sessionRoot: string, tasks: TaskMeta[], knownR
 			// 行自带 root：那是别的根里的任务，本账是「指路牌」——探 root 而不是本根
 			return pointsAtLiveTask(row, root);
 		});
-		writeJson(join(root, "index.json"), {
-			updatedAt: new Date().toISOString(),
-			tasks: [...list.map(indexRowOf), ...kept],
-		});
+		writeIndexRowsIfChanged(root, [...list.map(indexRowOf), ...kept]);
 	}
 	for (const root of new Set([...knownRoots, sessionRoot, ...groups.keys()])) {
 		if (groups.has(root) || hasTaskDirs(root)) continue;
@@ -663,7 +710,7 @@ export function writeIndexGrouped(sessionRoot: string, tasks: TaskMeta[], knownR
 		// cwd 换回本仓时，要靠 session_start 读它才能找到跳仓派出去的任务；死行顺手去掉。
 		const alive = readIndexRaw(root).filter((row) => pointsAtLiveTask(row, root));
 		if (alive.length > 0) {
-			writeJson(join(root, "index.json"), { updatedAt: new Date().toISOString(), tasks: alive });
+			writeIndexRowsIfChanged(root, alive);
 			continue;
 		}
 		deleteIndex(root);

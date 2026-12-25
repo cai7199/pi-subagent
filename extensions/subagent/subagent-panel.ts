@@ -9,11 +9,12 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { composeAskingInjection, fixInMainWanted, STOP_REASON_PREFIX } from "./contract.ts";
 import { composeInjection, formatElapsedMs, formatHeader, tailLines, type InjectionFacts } from "./inject.ts";
+import { readTailLines } from "./tail-read.ts";
 import { fallbackNotes } from "./shared.ts";
 import { readJson as readJsonFile, taskPaths, type TaskPaths } from "./state.ts";
 import { TERMINAL_STATES, type TaskMeta, type TaskRuntime, type TaskState } from "./types.ts";
 import { type Paint, type WidgetRow } from "./widget.ts";
-import { patchChanges, outsidePaths, promptSurfaces } from "./worktree.ts";
+import { patchChanges, outsidePaths, promptSurfaces, type PatchChange } from "./worktree.ts";
 
 /** 注入尾部行数预算（口径同 tail-read.ts 的 readTailLines；index.ts 的 output.md 尾读共用） */
 export const INJECT_TAIL_LINES = 15;
@@ -83,6 +84,8 @@ export function renderInjection(
 	paths: TaskPaths,
 	patch?: { patchFile: string; patchBytes: number },
 	report?: Record<string, unknown>,
+	/** 同轮 patch.diff 的解析结果：传入则不再重读；不传（外部调用/测试）按需解析一次 */
+	changes?: PatchChange[],
 ): string {
 	const head = formatHeader({
 		taskId: rt.meta.taskId,
@@ -97,10 +100,11 @@ export function renderInjection(
 	});
 	const reason = state === "done" ? undefined : rt.meta.reason ?? "unknown";
 	const blocked = blockedPaths(paths);
+	const files = changes ?? (patch?.patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patch.patchFile) : []);
 	return composeInjection(stoppedHeader(head, state, rt.meta.reason), {
-		...reportFacts(rt.meta.spec.agent, report, patch?.patchFile),
+		...reportFacts(rt.meta.spec.agent, report, files),
 		declared: rt.meta.spec.paths,
-		outside: outsideOf(rt.meta, patch?.patchFile),
+		outside: outsideOf(rt.meta, files),
 		tail: report ? undefined : transcriptTail(rt),
 		hasReport: Boolean(report),
 		dir: paths.dir,
@@ -125,9 +129,9 @@ function transcriptTail(rt: TaskRuntime): string | undefined {
 /**
  * report.json → 注入字段。字段的“有/无”在这里决定：必填字段在 schema 里仍然必填，
  * 但空数组与空串不占注入行。改动清单不取自 report（files_changed 已退场、多写也静默忽略）：
- * 由 patchChanges(patchFile) 机械解析 patch.diff；patch 文件缺失或读不出 → 空数组（<files> 段不出，不回退自报值）。
+ * 吃调用方给的 PatchChange 数组（同轮只解析一次）；patch 文件缺失或读不出 → 空数组（<files> 段不出，不回退自报值）。
  */
-function reportFacts(agent: string, report?: Record<string, unknown>, patchFile?: string): Omit<InjectionFacts, "dir"> {
+function reportFacts(agent: string, report?: Record<string, unknown>, files: PatchChange[] = []): Omit<InjectionFacts, "dir"> {
 	if (!report) return {};
 	const status = typeof report.status === "string" && report.status.trim() ? report.status.trim() : undefined;
 	const summary = typeof report.summary === "string" ? report.summary : undefined;
@@ -154,7 +158,6 @@ function reportFacts(agent: string, report?: Record<string, unknown>, patchFile?
 		const fixInMain = fixInMainWanted(report.fix_in_main) || undefined;
 		return { verdict, summary, findings, caveats, notCovered, blockedOn, fixInMain };
 	}
-	const files = patchFile ? patchChanges(patchFile) : [];
 	// 提示词面吃 files 的同一份解析结果（不二次读 patch.diff）；无 patch 时 files 为空 → 不出段
 	const prompts = promptSurfaces(files);
 	const tests = (Array.isArray(report.tests) ? report.tests : []).map((raw) => {
@@ -169,12 +172,21 @@ function reportFacts(agent: string, report?: Record<string, unknown>, patchFile?
 }
 
 /**
+ * 这份任务回执是否需要 patch.diff 的解析结果：worker 有 report 要列 files/prompts，声明了范围要查越界。
+ * 两者都不需要时别为了恢复/回执白读一遍大补丁。
+ */
+function wantsPatchFiles(meta: TaskMeta, report?: Record<string, unknown>): boolean {
+	if (meta.spec.paths && meta.spec.paths.length > 0) return true;
+	return Boolean(report) && meta.spec.agent !== "explorer" && meta.spec.agent !== "reviewer";
+}
+
+/**
  * 命线对账：patch 改动里越出全部声明范围（spec.paths）的文件；未声明范围、无 patch 或无越界 → undefined（<outside> 段不出）。
  */
-function outsideOf(meta: TaskMeta, patchFile: string | undefined): string[] | undefined {
+function outsideOf(meta: TaskMeta, files?: PatchChange[]): string[] | undefined {
 	const declared = meta.spec.paths;
-	if (!declared || declared.length === 0 || !patchFile) return undefined;
-	const out = outsidePaths(patchChanges(patchFile), declared);
+	if (!declared || declared.length === 0 || !files || files.length === 0) return undefined;
+	const out = outsidePaths(files, declared);
 	return out.length > 0 ? out : undefined;
 }
 
@@ -217,10 +229,12 @@ export function renderRecovered(rt: TaskRuntime, dir: string, noteOverride?: str
 		nudges: rt.meta.nudges,
 		fallbacks: rt.meta.fallbacks,
 	});
-	const patchBytes = existsSync(paths.patch) ? statSync(paths.patch).size : undefined;
+	const patchFile = existsSync(paths.patch) ? paths.patch : undefined;
+	const patchBytes = patchFile ? statSync(patchFile).size : undefined;
+	const files = patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patchFile) : [];
 	return composeInjection(stoppedHeader(head, rt.meta.state, rt.meta.reason), {
-		...reportFacts(rt.meta.spec.agent, report, paths.patch),
-		outside: outsideOf(rt.meta, paths.patch),
+		...reportFacts(rt.meta.spec.agent, report, files),
+		outside: outsideOf(rt.meta, files),
 		tail: report ? undefined : tailOfFile(paths.stdoutLog),
 		dir: paths.dir,
 		branch: rt.meta.branch,
@@ -234,11 +248,9 @@ export function renderRecovered(rt: TaskRuntime, dir: string, noteOverride?: str
 }
 
 function tailOfFile(file: string): string | undefined {
-	try {
-		if (!existsSync(file)) return undefined;
-		const text = readFileSync(file, "utf8").trimEnd();
-		return text ? tailLines(text, INJECT_TAIL_LINES) : undefined;
-	} catch {
-		return undefined;
-	}
+	// 恢复型任务的 output.md 可能到 MB 级：只读末尾字节，不再整文件同步读入。
+	const tail = readTailLines(file, INJECT_TAIL_LINES);
+	if (!tail || tail.lines.length === 0) return undefined;
+	const text = tail.lines.join("\n");
+	return tail.truncated ? `…\n${text}` : text;
 }

@@ -9,8 +9,7 @@ import { basename, dirname, join } from "node:path";
 import { agentDir } from "../lib/agent-dir.ts";
 import { ARTIFACT_INDEX } from "../lib/artifacts.ts";
 import { deleteBranchInHead } from "./git.ts";
-import { killTreeByPid } from "./rpc.ts";
-import { isProcessAlive, looksLikeReusedPid, processStartTimeMsAsync, readIndex, readMeta, readOwnerLock, taskPaths } from "./state.ts";
+import { isProcessAlive, killTreeByPidAsync, looksLikeReusedPid, processStartTimeMsAsync, readIndex, readMeta, readOwnerLock, taskPaths } from "./state.ts";
 import { TERMINAL_STATES } from "./types.ts";
 import { branchName, cleanupHasActiveOwner, sessionRootsOf } from "./worktree.ts";
 
@@ -122,6 +121,6 @@ export async function killOrphanChild(dir: string): Promise<string | null> {
 	if (owner && looksLikeReusedPid(owner.startedAt, await processStartTimeMsAsync(orphan))) {
 		return `skipped orphan pid ${orphan}: 该 pid 已被新进程复用`;
 	}
-	killTreeByPid(orphan);
+	await killTreeByPidAsync(orphan);
 	return `killed orphan child pid ${orphan}`;
 }
