@@ -16,7 +16,6 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "../lib/host.ts";
 import { sessionFileOf } from "../lib/host.ts";
 import { agentDir } from "../lib/agent-dir.ts";
-import { writeJsonAtomicInNewDir } from "../lib/atomic-write.ts";
 import { pathKey } from "../lib/paths.ts";
 import { tryGit } from "./git.ts";
 import { isProcessAlive, sessionIdFromFile } from "./state.ts";
@@ -49,6 +48,8 @@ export interface InstallPresenceOptions {
 	alive?: (pid: number) => boolean;
 	heartbeatMs?: number;
 	ttlMs?: number;
+	/** 生成 peer 提示时求值；有可调用 intercom 工具时追加一句通信提示，缺省不追加。 */
+	communicationHint?: () => string | undefined;
 }
 
 function sessionIdOf(ctx: ExtensionContext): string {
@@ -124,12 +125,8 @@ export async function readPresenceEntries(dir: string): Promise<PresenceEntry[]>
 	return entries;
 }
 
-export function writePresenceEntry(dir: string, entry: PresenceEntry): void {
-	writeJsonAtomicInNewDir(join(dir, `${sanitizeId(entry.sessionId)}.json`), entry);
-}
-
-/** 控制器热路径用的异步原子写：避免心跳在事件循环里做同步写盘。 */
-async function writePresenceEntryAsync(dir: string, entry: PresenceEntry): Promise<void> {
+/** 异步原子写存在（心跳热路径不阻塞事件循环）；旧同步版已删（生产零调用，仅测试用过）。 */
+export async function writePresenceEntry(dir: string, entry: PresenceEntry): Promise<void> {
 	const file = join(dir, `${sanitizeId(entry.sessionId)}.json`);
 	const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(16).slice(2)}.tmp`;
 	try {
@@ -234,6 +231,25 @@ export function formatPeerJoinedNotice(peers: readonly PresenceEntry[], now = Da
 	return `[workspace] New session(s): ${list}${more}.`;
 }
 
+export interface PeerCommunicationTool {
+	name?: string;
+	exposure?: string;
+}
+
+/** 有同仓活跃 peer 时的条件通信提示；只在 intercom 工具实际可调用时追加，避免指向不存在的工具。 */
+export function formatIntercomPeerHint(exposure: string | undefined): string | undefined {
+	if (exposure === "codemode" || exposure === "deferred") {
+		return "Coordinate with them via tools.intercom in codemode (action: list, send, ask).";
+	}
+	if (exposure === "direct") return "Coordinate with them via the intercom tool.";
+	return undefined;
+}
+
+export function presenceCommunicationHint(tools: readonly PeerCommunicationTool[] | undefined): string | undefined {
+	const intercom = tools?.find((tool) => tool.name === "intercom");
+	return intercom ? formatIntercomPeerHint(intercom.exposure) : undefined;
+}
+
 type PresenceTextContent = { type: "text"; text: string };
 
 export interface WorkspacePresence {
@@ -254,6 +270,15 @@ export function createWorkspacePresence(opts: InstallPresenceOptions = {}): Work
 	const heartbeatMs = opts.heartbeatMs ?? PRESENCE_HEARTBEAT_MS;
 	const ttlMs = opts.ttlMs ?? PRESENCE_TTL_MS;
 
+	function communicationHintText(): string | undefined {
+		try {
+			const hint = opts.communicationHint?.()?.trim();
+			return hint ? hint : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	let active: PresenceEntry | null = null;
 	let activeDir: string | null = null;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -267,7 +292,7 @@ export function createWorkspacePresence(opts: InstallPresenceOptions = {}): Work
 		const run = writeChain
 			.then(async () => {
 				if (active !== entry) return;
-				await writePresenceEntryAsync(dir, snapshot);
+				await writePresenceEntry(dir, snapshot);
 			})
 			.catch(() => {
 				/* best-effort */
@@ -370,7 +395,8 @@ export function createWorkspacePresence(opts: InstallPresenceOptions = {}): Work
 			}
 		}
 		if (!pendingNotice) return undefined;
-		const text = pendingNotice;
+		const hint = communicationHintText();
+		const text = hint ? `${pendingNotice}\n${hint}` : pendingNotice;
 		pendingNotice = null;
 		return {
 			message: {

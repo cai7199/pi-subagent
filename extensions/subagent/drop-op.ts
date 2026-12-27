@@ -16,7 +16,7 @@ import type { ChildHandle } from "./rpc.ts";
 import type { LogSink } from "./logsink.ts";
 
 export interface DropHost {
-	statusOps: Pick<StatusOps, "opTaskId" | "locateTask" | "noTaskText">;
+	statusOps: Pick<StatusOps, "opTaskId" | "locateTask" | "noTaskText" | "knownTaskIds">;
 	queue: string[];
 	tasks: Map<string, TaskRuntime>;
 	order: string[];
@@ -37,9 +37,10 @@ export function createDropOp(host: DropHost) {
 	/** subagent_ops 的 drop 支：终止 + 删除 */
 	async function opDrop(rawId: string) {
 		const out = textResult;
-		const taskId = host.statusOps.opTaskId(rawId);
+		const known = host.statusOps.knownTaskIds();
+		const taskId = host.statusOps.opTaskId(rawId, known);
 		const found = host.statusOps.locateTask(taskId);
-		if (!found) return out(host.statusOps.noTaskText(rawId), true);
+		if (!found) return out(host.statusOps.noTaskText(rawId, known), true);
 		// 内置终止：任意非终态先终结再删，不再要求调用方先走 subagent_ops(op:"interrupt")。
 		// - 在队列：原位静默排队终止（不走 finalize，子进程从未生过，也产不出回执）；
 		// - 运行中/reporting：await 静默 finish——finalize 先杀子进程再落账，不产回执/补丁/汇总；

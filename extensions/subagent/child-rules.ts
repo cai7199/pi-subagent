@@ -40,6 +40,17 @@ export type ChildRuleOptions = {
 	sections?: Record<string, string>;
 };
 
+/** 子代理正文不写工具路由（保持通用）；按本会话实际声明的工具补效果事实，工具缺失时自动消失。 */
+const CAPABILITY_GUIDELINES: ReadonlyArray<{ tool: string; line: string }> = [
+	{ tool: "codemode", line: "`codemode` calls run in parallel; a throw costs only that call's result." },
+];
+
+/** 按 selectedTools 过滤出的能力说明行。 */
+export function capabilityGuidelines(selectedTools: readonly string[] | undefined): string[] {
+	const present = new Set(selectedTools ?? []);
+	return CAPABILITY_GUIDELINES.filter(({ tool }) => present.has(tool)).map(({ line }) => line);
+}
+
 /**
  * 收集本会话应出现的规则行：先按 `selectedTools` 的顺序取工具级规则，再收扩展级规则
  * （事件里已有的在前，注册表揭底的后上）。
@@ -62,6 +73,7 @@ export function collectRules(
 	for (const name of options.selectedTools ?? []) {
 		for (const line of options.toolGuidelines?.[name] ?? []) add(line);
 	};
+	for (const line of capabilityGuidelines(options.selectedTools)) add(line);
 	for (const line of options.promptGuidelines ?? []) add(line);
 	for (const line of extraGuidelines) add(line);
 	return out;

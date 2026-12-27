@@ -29,7 +29,7 @@ export interface ResumeHost {
 	queue: string[];
 	finalizing: Map<string, Promise<void>>;
 	resuming: Set<string>;
-	statusOps: Pick<StatusOps, "opTaskId" | "locateTask" | "noTaskText" | "deliveryFlagOf" | "stopTask">;
+	statusOps: Pick<StatusOps, "opTaskId" | "locateTask" | "noTaskText" | "knownTaskIds" | "deliveryFlagOf" | "stopTask">;
 	makeRuntime: (meta: TaskMeta, paths: TaskPaths) => TaskRuntime;
 	persist: (rt: TaskRuntime) => void;
 	pump: () => void;
@@ -101,9 +101,10 @@ export function createResumeOps(host: ResumeHost) {
 			}
 			return out(rows.length > 0 ? ["Resumable:", ...rows].join("\n") : "Nothing to resume (finished tasks cannot be resumed — dispatch a new one).");
 		}
-		const taskId = host.statusOps.opTaskId(rawId);
+		const known = host.statusOps.knownTaskIds();
+		const taskId = host.statusOps.opTaskId(rawId, known);
 		const found = host.statusOps.locateTask(taskId);
-		if (!found) return out(host.statusOps.noTaskText(rawId), true);
+		if (!found) return out(host.statusOps.noTaskText(rawId, known), true);
 		// 完成态：没有可续的历史，指路派新单（不拿“临时故障”的口径让人白试）。
 		// blocked 交卷的 done 得分开说：它交了一半，能取的是分支产出、缺的那块是新单——只丢一句“不能续”等于把调用方堵死。
 		if (found.meta.state === "done") {
@@ -182,9 +183,10 @@ export function createResumeOps(host: ResumeHost) {
 		const out = textResult;
 		const { taskId: rawId, answer } = params as { taskId: string; answer: string };
 		if (typeof answer !== "string" || answer.trim().length === 0) return out("answer is empty", true);
-		const taskId = host.statusOps.opTaskId(rawId);
+		const known = host.statusOps.knownTaskIds();
+		const taskId = host.statusOps.opTaskId(rawId, known);
 		const found = host.statusOps.locateTask(taskId);
-		if (!found) return out(host.statusOps.noTaskText(rawId), true);
+		if (!found) return out(host.statusOps.noTaskText(rawId, known), true);
 		if (!found.rt) return out(`${taskId} is not live in this process (left over from an earlier session) — it cannot be answered`, true);
 		const pending = found.meta.pending;
 		if (!pending) {

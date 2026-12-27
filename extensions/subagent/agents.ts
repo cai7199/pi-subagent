@@ -49,6 +49,7 @@ const LOCAL_EXTENSIONS = [
 	"office",
 	"screenshot",
 	"context-manager",
+	"mcp-lazy",
 ];
 
 const SKILLS_ALL = new Set(["all", "*"]);
@@ -181,8 +182,8 @@ const AGENT_FRONTMATTER_KEY_DOCS: ReadonlyArray<{ key: string; doc: string }> = 
 	{ key: "description", doc: "free text; unset = empty" },
 	{ key: "model", doc: "provider/model-id or model-id; unset = the parent session's model" },
 	{ key: "thinking", doc: `${THINKING_LEVELS.join("/")}; unset = the agent's own thinking level` },
-	{ key: "tools", doc: "comma/space separated tool names; unset = only the tools the harness injects" },
-	{ key: "extensions", doc: "comma/space separated extension names; unset = only the security extensions the harness injects" },
+	{ key: "tools", doc: "comma/space separated tool names; unset = only the tools the harness injects. Extension tools (e.g. office__*) must also be named here, or they are dropped before registration and nothing — codemode scripts included — can call them." },
+	{ key: "extensions", doc: "comma/space separated extension names; unset = only the security extensions the harness injects. Naming an extension alone is not installing it: its tools register only when also named in tools (exposure=codemode only decides whether the model sees them directly)." },
 	{ key: "skills", doc: "comma/space separated skill names, or all / none; unset = none" },
 	{ key: "context", doc: "none / all; unset = none" },
 	{ key: "timeout", doc: `seconds; unset = ${DEFAULT_TIMEOUT_MS / 1000}` },
@@ -690,8 +691,13 @@ export function buildChildArgs(opts: BuildArgsOptions): string[] {
 	// 永远 --no-extensions：子进程只加载 md 里声明的扩展，从不继承包默认扩展
 	// （默认里就有 subagent 自身；继承了就变成子代理能再派子代理）
 	args.push("--no-extensions");
-	for (const name of extensions) {
-		for (const resolved of resolveExtensionArgs(name, opts.warnings)) args.push("-e", resolved);
+	// mcp-lazy 与 builtin:mcp 同时声明是为了公开包兜底；本地能解析 mcp-lazy 时只注入
+	// mcp-lazy，否则内置 mcp 会被宿主判定为被替换并往子进程日志打一条替代警告。
+	const resolvedExtensions = extensions.map((name) => ({ name, resolved: resolveExtensionArgs(name, opts.warnings) }));
+	const hasMcpLazy = resolvedExtensions.some(({ name, resolved }) => name === "mcp-lazy" && resolved.length > 0);
+	for (const { name, resolved } of resolvedExtensions) {
+		if (name === "builtin:mcp" && hasMcpLazy) continue;
+		for (const resolvedArg of resolved) args.push("-e", resolvedArg);
 	}
 	if (tools.length === 0 && declaredCount === 0) args.push("--no-tools");
 	return args;

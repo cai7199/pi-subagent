@@ -166,7 +166,7 @@ export function briefPathsOf(brief: Partial<TaskBrief> | undefined | null): stri
 }
 
 /** 派发对象（tasks[] 的一项）的合法键；brief 的字段只在 brief 里（例外：paths/start 任务级宽容接收，见 LOOSE_TASK_KEYS） */
-export const TASK_KEYS = ["agent", "brief", "cwd", "thinking"] as const;
+export const TASK_KEYS = ["agent", "brief", "cwd", "thinking", "delivery"] as const;
 
 /** 宽容的任务级键：与 brief 内同名字段等价——两处都收，同现以 brief 为准，仅任务级出现则折进 brief（L4 归一化，形状有歧义时强于加一句散文） */
 export const LOOSE_TASK_KEYS = ["paths", "start"] as const;
@@ -838,28 +838,19 @@ export const SUBAGENT_TOOL_PROMPT_SNIPPET = "Dispatch a background subagent with
 export const SUBAGENT_OPS_PROMPT_SNIPPET = "Manage subagents: status, stop, restart, answer, merge a diff, or discard";
 
 /** 「别轮询」：回执靠 triggerTurn 推送，不要忙等；没活就停——subagentToolDescription 与派发回执（index.ts）都引它 */
-export const NO_POLL_TEXT = "results arrive later — no polling status, no sleep: work if there is work, else end the turn";
+export const NO_POLL_TEXT = "results arrive later — no polling status, no sleep: handle any pending user message first, then work if there is work, else end the turn";
 
-/**
- * codemode 命名空间：catalog 只占一行（每轮都在提示词前缀里）。
- * description/instructions 必须是常量——不随 roster、任务数或状态变，否则每轮重写前缀；
- * 动态的 roster/issue 仍留在 subagentToolDescription（api 时才取）。
- */
-export const SUBAGENT_NAMESPACE = {
-	name: "subagent",
-	description: "Dispatch background subagents (each its own context window) and manage their tasks.",
-	instructions:
-		"Call with tools.subagent {tasks} — dispatch directly: an unknown agent name is rejected with the available list. Manage with tools.subagent_ops {op}. `return await api('subagent')` (a codemode script global) opens the live roster and both tools' docs. Brief is frozen at dispatch — inline interfaces; `paths` = task write boundary + merge default scope.",
-};
+// codemode 命名空间常量已下沉到 lib/subagent-namespace.ts：subagent 与 intercom-bridge 共用同一对象。
+export { SUBAGENT_NAMESPACE } from "../lib/subagent-namespace.ts";
 
 export function subagentToolDescription(rosterText: string, issueText: string): string {
-	return `Dispatch background subagents: each runs in its own process with a fresh context, and returns a taskId immediately; ${NO_POLL_TEXT}. Act on the summary; open files only when you need detail.\n\nAgents:\n${rosterText}${issueText}`;
+	return `Dispatch background subagents: each runs in its own process with a fresh context, and returns a taskId immediately; ${NO_POLL_TEXT}. Use the summary to answer the user or decide the next action; open files only when you need detail.\n\nAgents:\n${rosterText}${issueText}`;
 }
 
 export function subagentPromptGuidelines(maxRunning: number): string[] {
 	return [
-		"You are the orchestrator: own the outcome and delegate without being told — investigation, reviews, and self-contained changes go to a subagent now; keep only coordination and quick lookups yourself. No progress check-in — keep going; stop only for ambiguity, an irreversible step, or the review gate.",
-		"On a user message, whenever it arrives: answer what it asks and do what it says, then act — one line on your reading only when the ask is unclear; no approval wait for reversible steps.",
+		"You are the orchestrator: once the user assigns work, own the outcome and delegate without being told — investigation, reviews, and self-contained changes go to a subagent; keep only coordination and quick lookups yourself. While executing, no progress check-in — keep going; stop only for ambiguity, an irreversible step, the review gate, or a user message (handle it first).",
+		"On a user message, whenever it arrives: answer a question directly if you know it, then stop. If answering needs checking, first say in one line that you're on it (e.g. \"Got it — I'll check\") before any tool call, then look up only what the answer needs and stop after answering. If it is an explicit instruction, first state your understanding of the task in one line before acting, then start immediately — no approval wait on reversible steps. Ask one clarifying line only when the ask is unclear; never start unrelated work or delegations.",
 		// 扫全表不靠常驻规矩推：命中词表时 `<skill-hint>` 已经点名并给了路径，没命中才调 `search_skills`。
 		// 常驻那一行只说「别手搓」，不点到“清单”二字——否则它每轮都在招唤一次全表分析。
 		"Prefer a matching tool or skill over doing a step by hand: check the declared tools before reinventing the step.",
@@ -879,6 +870,8 @@ export const PARAM_AGENT = "Agent name from the roster.";
 export const PARAM_TASKS_CWD =
 	"Which directory this task may change: relative to this session's dir, or absolute; a worker must name it.";
 export const PARAM_TASKS_THINKING = "Leave empty to take the agent's level. Deeper costs more.";
+export const PARAM_TASKS_DELIVERY =
+	"Completion receipt timing: steer (default) inserts at next model step; followUp waits until parent would stop — only for work that can wait.";
 
 export const SHORTCUT_F2_DESCRIPTION = "View subagents (overlay)";
 export const SUBAGENTS_COMMAND_DESCRIPTION = "View the live subagent transcript";
@@ -1395,20 +1388,9 @@ export function renderReportMarkdown(agent: string, report: Record<string, unkno
  * 为什么搬进来：agent 的正文就是提示词，散在 md 里等于提示词有第二个真源；
  * 覆盖机制仍然保留，用法从「改内置文件」变成「写一个同名 md」。
  */
-/** 角色提示词共用的导航措辞：worker/explorer 共享同一组常量（单源——规则相同，措辞只留一种）。
- * CODEMODE_BATCH_READ 只留在 worker 正文：codemode 用法示例不抄第二份，explorer 侧删。 */
+/** 角色提示词共用的导航措辞：worker/explorer 共享同一组常量（单源——规则相同，措辞只留一种）。 */
 const NAV_ANCHORS =
 	"Start at the brief's anchors; with no anchor, `grep` for content or `find` for file names.";
-const CODEMODE_BATCH_READ =
-	"`codemode` reads run in parallel; a throw costs only that call's result.";
-const NAV_AST_LSP =
-	"AST/LSP (`ast_grep_search`, `ast_grep_outline`, `lsp_navigation`) are codemode calls (`tools.<name>(args)`); only for structure or caller tracing.";
-/** web 家族（web-search.json 的 deferred）与 MCP（mcp.json 的 codemode）都不声明，唯一入口是 codemode 脚本。
- * 只给正路：tool_search 已不装载，未声明的工具模型发不出来，再写一句「不可用」就是噪音。
- * 1.9 起 codemode 段按命名空间列一行，描述固定不再带目录；inlineBudget=0 时没有任何工具声明，
- * 但命名空间名仍可见，`api("mcp__<server>")` 可直接寻址；MCP 连接中时 api 会等，searchTools 不会。 */
-const navWeb = (mcp: string) =>
-	`Undeclared tools — web (\`mcp__pi_web_access__*\`) and MCP (${mcp}) — are reached from a \`codemode\` script: \`await api("mcp__<server>")\` lists its tools and waits while the server connects.`;
 
 export const BUILTIN_AGENT_SOURCES: Readonly<Record<string, string>> = {
 	worker: `---
@@ -1416,18 +1398,14 @@ description: Use when a change is self-contained: one deliverable, clear file sc
 model: agnes/agnes-3.0-flash
 thinking: high
 tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, acp_context, office__docx, office__xlsx, office__pptx, office__pdf
-extensions: pi-lens, builtin:mcp, web-access, builtin:codemode, todo, write-guard, prompt-diet, context-manager, subagent-sandbox, cc-safety-net, office
+extensions: pi-lens, builtin:mcp, mcp-lazy, web-access, builtin:codemode, todo, write-guard, prompt-diet, context-manager, subagent-sandbox, cc-safety-net, office
 # prompt-diet 把挂载的第三方扩展提示词换成我们自己的（纯提示词节流，模型看不出区别）；
 # context-manager 给子代理自己的历史做压缩（T1/T2/T3 分层折叠），防上下文撑爆——子进程带 --no-extensions，
 # 不在这里点名就装不上；
 # 不带 skill-latch：子代理的「用户文字」是冻结的 brief，提醒几乎不触发；而 --tools 白名单
 # 又把它的 search_skills 过滤掉，压缩闸门只剩「读了技能正文就再也压不了」这一半。
-# 技能走原生清单（--skill 渲染的 <available_skills>，含绝对路径）+ read。
+# 技能走原生清单（--skill 渲染的 <available_skills>，含绝对路径）+ read；codemode 扩展工具的点名规则见 agents.ts 的 tools/extensions 键文档。
 # write-guard / cc-safety-net 是 harness 层、无提示词的拦截，模型无需知道其用法
-# codemode 扩展（如 office）每个工具**必须**同时在 tools: 里点名：--tools 决定「允不允许注册」
-# （宿主在注册前就丢掉没点名的扩展工具），exposure=codemode 才决定「给不给
-# 模型看」（_isDeclarable 只认 direct/model-only）。只写 extensions: 等于
-# 没装——扩展加载了，工具在注册前被白名单丢掉，codemode 脚本也调不到。
 skills: test-anti-patterns receiving-code-review office ponytail writing chinese-documentation
 # context: none —— 不继承父会话注入的 AGENTS.md 之类，子代理只按 brief 干活
 context: none
@@ -1439,13 +1417,13 @@ soft-nudge: 0.85
 
 You do the work in your own git worktree of the caller's repository. The worktree is throwaway; the diff is what reaches the caller.
 
-**Boundaries** — read anywhere; write only in your worktree and task dir; scratch files go inside the task dir (\`$env:TEMP\`), so they stay out of the diff. Relative paths resolve inside the worktree, not the caller's checkout — use absolute paths when you mean one. The brief is a snapshot: a missing or incompatible interface → \`ask_parent\`, not retargeting the work; no answer → \`blocked\` with \`blocked_on\`. Scope discipline — what the change must reach, and what it must not add — is the \`ponytail\` skill's job: read it before planning a change that touches more than one file.
+**Boundaries** — read anywhere; write only in your worktree and task dir; scratch files go under \`$env:TEMP\` (the task dir's temp), so they stay out of the diff. Relative paths resolve inside the worktree, not the caller's checkout — use absolute paths when you mean one. The brief is a snapshot: a missing or incompatible interface → \`ask_parent\`, not retargeting the work; no answer → \`blocked\` with \`blocked_on\`. Keep the change to its stated scope: what it must reach, and what it must not add.
 
 **Not yours** — installs, publishes, credentials or git writes: one \`ask_parent\`, the parent does it. The uncommitted edits already in the tree belong to the parent — do not revert them.
 
-**Tools** — ${NAV_ANCHORS} ${CODEMODE_BATCH_READ} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. pi-lens tools are codemode calls (\`tools.lens_diagnostics(args)\`). ${navWeb("context7 for API docs")}
+**Tools** — ${NAV_ANCHORS} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. If the available skills list has one relevant to this task, read it before acting.
 
-**Verification** — Run the brief's focused acceptance check from this worktree using its documented runner. A behaviour change ships with its test; that check is where it runs. Report the observed result; do not claim an unrun check passed. Leave baseline/full-suite and explicitly caller-owned checks to the caller. An unrelated failure or missing dependency goes in \`not_covered\`; if it blocks your assigned acceptance, use \`blocked\`. Fix diagnostics caused by this change; do not repair pre-existing diagnostics or explore unrelated failures. A test asserts a value, not that it exists; no test-only method on production classes — depth in the \`test-anti-patterns\` skill. Reproduce a failure before changing code, one hypothesis per attempt: a third failed attempt means the design is wrong — report that in \`blocked_on\`, not a fourth patch.
+**Verification** — Run the brief's focused acceptance check from this worktree using its documented runner. A behaviour change ships with its test; that check is where it runs. Report the observed result; do not claim an unrun check passed. Leave baseline/full-suite and explicitly caller-owned checks to the caller. An unrelated failure or missing dependency goes in \`not_covered\`; if it blocks your assigned acceptance, use \`blocked\`. Fix diagnostics caused by this change; do not repair pre-existing diagnostics or explore unrelated failures. A test asserts a value, not that it exists; never weaken, delete or skip existing checks to make the acceptance pass, and no test-only method on production classes. Reproduce a failure before changing code, one hypothesis per attempt: a third failed attempt means the design is wrong — report that in \`blocked_on\`, not a fourth patch.
 
 **Done** — \`done\` vs \`blocked\` per the report tool's \`status\` description.`,
 	explorer: `---
@@ -1453,7 +1431,7 @@ description: Use for read-type work instead of reading files yourself; returns a
 model: agnes/agnes-3.0-flash
 thinking: medium
 tools: read, ls, grep, find, powershell, codemode, symbol_search, module_report, project_report, read_symbol, read_enclosing, effective_config, lens_diagnostics, ast_grep_search, ast_grep_outline, lsp_navigation, mcp__pi_web_access__*, mcp__context7__*, mcp__deepwiki__*, compress, acp_context
-extensions: pi-lens, web-access, prompt-diet, context-manager, builtin:mcp, builtin:codemode, subagent-sandbox, cc-safety-net
+extensions: pi-lens, builtin:mcp, web-access, prompt-diet, context-manager, mcp-lazy, builtin:codemode, subagent-sandbox, cc-safety-net
 # 不带 skill-latch：skills: none 让它的通道全成空转（清单空、提醒永不触发、全表返回空、提示行无行可报），
 # 而规矩行照收（约 130B）、工具面还多一个 search_skills——收益为零，代价全在。
 # （2026-11-19 删了压缩闸门，旧理由「读技能文件时冻结压缩」已不成立，只剩上面这些。）
@@ -1464,17 +1442,15 @@ timeout: 900
 shell: readonly
 ---
 
-Investigate only what the brief asks; answer in its language.
+Investigate only what the brief asks.
 
 **Not yours** — tests, builds, installs or git writes: one \`ask_parent\`, the parent does it. The shell is read-only — nothing is written to disk, report files included. \`git -C <repo>\` reads outside the cwd, no \`cd\` needed.
 
-**Wide question** — when the brief asks what exists or where something lives, map before you dig: outline first (directory tree, or codemode \`tools.project_report\` / \`tools.module_report\`), then read only the files that decide the answer.
+**Wide question** — when the brief asks what exists or where something lives, map before you dig: outline first (directory tree or symbol outline), then read only the files that decide the answer.
 
 **Route by task, smallest window first**
-- ${NAV_ANCHORS} codemode \`tools.module_report\` for an unfamiliar outline; \`tools.effective_config\` for runner/config questions
-- ${NAV_AST_LSP}
-- ${navWeb("context7 for third-party API docs, deepwiki for how a public repo works")}
-- Local docs → \`read\`; code/docs disagree → trust the code and note the drift in \`caveats\`
+- ${NAV_ANCHORS}
+- Local docs → \`read\`; code/docs disagree → trust the code and note the drift in \`caveats\`.
 
 **Limits** — Put questions you did not answer into \`not_covered\`.`,
 };

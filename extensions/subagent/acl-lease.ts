@@ -21,12 +21,12 @@ interface Lease {
 	holders: number[];
 }
 
-const leaseDir = (): string => join(tmpdir(), "pi-acl-lease");
+export const leaseDir = (): string => join(tmpdir(), "pi-acl-lease");
 /** 依赖树 deny 只拒写/删除/改 ACL/夺所有权；泛型 (W,D) 会连读一起拒，见 os-acl.ts 的 VM 证据。 */
 const DEPS_DENY_RIGHTS = "(OI)(CI)(WD,AD,DE,DC,WDAC,WO)";
 
 const leaseFile = (depsDir: string): string =>
-	join(leaseDir(), createHash("sha1").update(depsDir.toLowerCase()).digest("hex").slice(0, 16) + ".json");
+	join(leaseDir(), `${createHash("sha1").update(depsDir.toLowerCase()).digest("hex").slice(0, 16)}.json`);
 
 /** pid 还活着吗。僵尸/已退出一律 false，用来回收崩溃留下的持有者。 */
 function alive(pid: number): boolean {
@@ -146,5 +146,21 @@ export function releaseStaleLeases(run: Runner): number {
 			/* ignore */
 		}
 	}
+	return cleared;
+}
+
+/** 本进程是否已执行过惰性兜底清理（测试/诊断用）。 */
+let staleLeaseCleanupDone = false;
+
+/**
+ * 进程级一次性的惰性兜底：把 releaseStaleLeases 推迟到首次真正需要 ACL 的时刻
+ * （rpc.ts 的 writeGuardLine，即首次实际派发）再执行，每个进程至多清一次；
+ * 重复调用是 no-op，import 本模块本身无任何副作用。
+ */
+export function releaseStaleLeasesOnce(run: Runner): number {
+	if (staleLeaseCleanupDone) return 0;
+	const cleared = releaseStaleLeases(run);
+	// 成功跑完才落一次性格：若极端情况下读取临时目录本身抛错，下次派发还能重试。
+	staleLeaseCleanupDone = true;
 	return cleared;
 }

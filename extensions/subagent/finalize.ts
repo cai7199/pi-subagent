@@ -25,6 +25,8 @@ export interface FinalizeHost {
 	shuttingDown(): boolean;
 	claimInjection(rt: TaskRuntime, attempt: number): string | undefined;
 	releaseInjection(rt: TaskRuntime, token: string): void;
+	markDeliveryQueued(rt: TaskRuntime): void;
+	recordDeliveryFailure(rt: TaskRuntime, error: unknown): void;
 	persist(rt: TaskRuntime): void;
 	/** 让出一个并发槽位并尝试拉起队列里的下一个任务 */
 	releaseSlot(): void;
@@ -160,11 +162,11 @@ export function createFinalize(h: FinalizeHost) {
 						const queued = h.injector.queue(
 							customTypeOf(rt.meta.spec.agent),
 							renderInjection(rt, state, elapsed, paths, patch, report, changes),
+							{ onFailure: (error) => h.recordDeliveryFailure(rt, error), delivery: rt.meta.spec.delivery },
 						);
 						void queued
 							.then(() => {
-								rt.meta.delivered = true;
-								h.persist(rt);
+								h.markDeliveryQueued(rt);
 							})
 							.catch(() => {
 								/* 发送失败时 Injector 会把消息放回 pending；真 reject 也不留 claim，交给后续补投 */

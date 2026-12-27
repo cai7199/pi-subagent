@@ -1,5 +1,5 @@
 /**
- * subagent 的小型纯函数：限流值、状态行、回执判断、产物行、耗时格式。
+ * subagent 的小型纯函数：状态行、回执判断、产物行、耗时格式。
  *
  * 不持有扩展状态；需要 runtime/meta 的只读字段，便于直接单测。
  */
@@ -8,12 +8,6 @@ import { statSync } from "node:fs";
 import { resolveAgentSpec } from "./agents.ts";
 import { taskPaths } from "./state.ts";
 import type { AgentSpec, TaskMeta, TaskRuntime } from "./types.ts";
-
-export function clampRunning(raw: string | undefined): number {
-	const n = Number.parseInt(raw ?? "", 10);
-	if (!Number.isFinite(n) || n < 1) return 6;
-	return Math.min(n, 8);
-}
 
 /** 子进程 stderr 里已知的无害噪音 */
 const NOISE_STDERR = /^Warning: No project session found with id /;

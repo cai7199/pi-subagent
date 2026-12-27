@@ -48,12 +48,17 @@ export function canTransition(from: TaskState, to: TaskState): boolean {
 	return TRANSITIONS[from].includes(to);
 }
 
+/** 完成回执投递方式：steer（默认，下一模型步骤插入）或 followUp（等父代理自然收尾时再收）。 */
+export type SubagentDelivery = "steer" | "followUp";
+
 export interface TaskSpec {
 	agent: string;
 	prompt: string;
 	/** 绝对路径；带 worktree 的 agent 在 start() 里被改写为 worktree 路径 */
 	cwd: string;
 	thinking?: string;
+	/** 派发时选定的完成回执投递方式；缺省（旧 meta）按 steer。随 meta 落盘，recover / resume 继承。 */
+	delivery?: SubagentDelivery;
 	/** 是否给这个任务拉 worktree（来自 agent frontmatter；worker 为 true） */
 	worktree?: boolean;
 	/** 声明的改动范围（brief.paths，仓根相对、斜杠归一化）：仅 worker 任务有；merge 的 paths 缺省即取它，
@@ -90,6 +95,14 @@ export interface TaskMeta {
 	/** 催缴次数；本任务恒为 0 */
 	nudges: number;
 	delivered: boolean;
+	/** 回执已交给宿主会话的时间（sendMessage 返回成功；不等于父模型已消费） */
+	deliveryQueuedAt?: string;
+	/** 父代理模型实际消费到该回执的请求时间（父扩展 context 钩子观测到回执首次进入请求） */
+	deliveryConsumedAt?: string;
+	/** 投递失败（Injector 捕获的异常）：最近错误、失败时间与累计尝试次数，供状态可观测 */
+	deliveryError?: string;
+	deliveryFailedAt?: string;
+	deliveryAttempts?: number;
 	/** worktree 基准 commit；02 写入 */
 	base?: string;
 	/** worktree 分支名；02 写入 */
@@ -150,6 +163,30 @@ export interface TaskMeta {
 	takenPaths?: string[];
 	/** The full patch hash against which takenPaths was accepted. */
 	takenPatchSha256?: string;
+}
+
+/** 终态任务是否还在等父代理消费回执，或投递失败正在重试；用于 widget/watch/status 保持可见。 */
+export function pendingDeliveryOf(
+	meta: Pick<TaskMeta, "state" | "deliveryQueuedAt" | "deliveryConsumedAt" | "deliveryError">,
+): "awaiting" | "retry" | undefined {
+	if (!TERMINAL_STATES.has(meta.state)) return undefined;
+	if (meta.deliveryError) return "retry";
+	if (meta.deliveryQueuedAt && !meta.deliveryConsumedAt) return "awaiting";
+	return undefined;
+}
+
+/** 完成回执投递模式；旧 meta 缺省按 steer。 */
+export function deliveryModeOf(meta: Pick<TaskMeta, "spec">): SubagentDelivery {
+	return meta.spec.delivery === "followUp" ? "followUp" : "steer";
+}
+
+/** 终态待投递在 status/widget/F2 里的短标签；followUp 会等父代理自然收尾，显式标出让父代理知道在等什么。 */
+export function pendingDeliveryToolLabel(
+	meta: Pick<TaskMeta, "spec">,
+	delivery: "awaiting" | "retry",
+): string {
+	const base = delivery === "retry" ? "delivery retry" : "awaiting parent";
+	return deliveryModeOf(meta) === "followUp" ? `${base} (followUp)` : base;
 }
 
 /** 进程内运行时（不落盘的那部分） */

@@ -56,11 +56,12 @@ export function createMergeOp(statusOps: Pick<StatusOps, "knownTaskIds" | "locat
 					true,
 				);
 		}
-		const hit = resolveTaskId(rawId, statusOps.knownTaskIds());
+		const known = statusOps.knownTaskIds();
+		const hit = resolveTaskId(rawId, known);
 		const out = textResult;
 		const taskId = hit.id ?? rawId.trim();
 		const found = statusOps.locateTask(taskId);
-		if (!found) return out(statusOps.noTaskText(rawId), true);
+		if (!found) return out(statusOps.noTaskText(rawId, known), true);
 		if (!found.meta.worktree || !found.meta.branch || !found.meta.base || !found.meta.repo)
 			return out(`${taskId} (${found.meta.spec.agent}) has no worktree — nothing to merge`, true);
 		if (!TERMINAL_STATES.has(found.meta.state))
@@ -79,7 +80,7 @@ export function createMergeOp(statusOps: Pick<StatusOps, "knownTaskIds" | "locat
 			// 全量文件清单；候选集 = 全量 − 已取（takenPaths）——已落进主检出的路径不再入候选，
 			// 否则 git apply 会因内容已在工作区而失败（第 2 条口径 C）。
 			const fullPatch = join(found.dir, "patch.diff");
-			const all = patchChanges(fullPatch);
+			const all = patchChanges(fullPatch, { content: false });
 			const taken = found.meta.takenPaths ?? [];
 			const patchVersion = createHash("sha256").update(await readFile(fullPatch)).digest("hex");
 			if (taken.length > 0 && found.meta.takenPatchSha256 !== patchVersion) {

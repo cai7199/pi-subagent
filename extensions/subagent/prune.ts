@@ -191,7 +191,7 @@ export async function pruneTaskBranches(
 				}
 				const verdict = classifyPruneTask({
 					exists: true,
-					changes: patchChanges(patchFile),
+					changes: patchChanges(patchFile, { content: false }),
 					takenPaths: meta.takenPaths ?? [],
 					declared: meta.spec?.paths ?? [],
 				});

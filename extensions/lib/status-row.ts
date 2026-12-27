@@ -123,15 +123,14 @@ const HINT_MINI_FLOOR = 4;
 /** 右侧留白：右段末列落在 width-1-RIGHT_INSET；全部布局按扣掉留白后的有效宽度计算 */
 const RIGHT_INSET = 3;
 
-/** 剥掉尾部提示后的基串（保留基串自带的空白着色前缀） */
-function baseOf(text: string): string {
-	const i = text.lastIndexOf(HINT_FULL);
-	if (i < 0 || !text.slice(i).endsWith(HINT_FULL)) return text;
-	return text.slice(0, i);
-}
-
+/**
+ * 替换尾部提示：保留提示后面的 ANSI 收尾（主题着色会在 `F2 open` 后带 `ESC[22;39m` 等 reset），
+ * 不能要求原文以裸 `F2 open` 结尾，否则会把整串当基串再追加降级提示，显示成 `F2 openF2`。
+ */
 function swapHint(text: string, step: string): string {
-	return step === "" ? baseOf(text) : `${baseOf(text)}${step}`;
+	const i = text.lastIndexOf(HINT_FULL);
+	if (i < 0) return text;
+	return `${text.slice(0, i)}${step}${text.slice(i + HINT_FULL.length)}`;
 }
 
 /**

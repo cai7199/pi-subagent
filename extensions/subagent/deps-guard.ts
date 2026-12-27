@@ -11,6 +11,10 @@
  *
  * 结构铁律：本文件只依赖 node:builtin；所有外部命令（fsutil / powershell / icacls）都通过
  * 注入的 Runner 执行，单测用假 runner，绝不真跑 icacls 改系统状态。
+ *
+ * 语义注：依赖树变化提示是给人看的 notice（UI 通道），不是安全边界——快照跨进程的对账以
+ * 磁盘文件为准，进程内只做 5 分钟 TTL 缓存省掉重复扫盘（见 checkDepsTree）：盲点内错过
+ * 外部对依赖树的写入是可接受的，崩溃重试等高频路径也因此不再每次全量 stat 139+ 个包。
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
@@ -367,6 +371,20 @@ interface SnapshotFile {
 }
 
 /**
+ * 进程级扫描 TTL：同一依赖树 5 分钟内再进 checkDepsTree 直接复用上次快照（当 prev，diff 恒空），
+ * 跳过 readdirSync + 逐包 stat/read 的全量扫描与快照回写。依据：提示是给人看的 notice 而非
+ * 安全边界（文件头语义注），盲点可接受；跨进程正确性仍由磁盘快照兜住。崩溃重试（retryAfterCrash
+ * 每放一次 3 倍放大）吃的主要就是这条快路径。
+ */
+const DEPS_SCAN_TTL_MS = 5 * 60_000;
+const depsScanCache = new Map<string, { snapshot: DepsSnapshot; at: number }>();
+
+/** 清进程级扫描缓存：单测跨用例隔离用；生产调用等价于「下次 check 强制重扫」。 */
+export function clearDepsScanCache(): void {
+	depsScanCache.clear();
+}
+
+/**
  * `<root>/releases/<版本>/node_modules` → `{ releases: <root>/releases, snapshots: <root>/state/deps-snapshots }`；
  * 非标准布局（测试或自定义安装下 `<任意>/node_modules`）返回 undefined。
  */
@@ -502,12 +520,20 @@ export function formatDepsChange(diff: DepsDiff): string | undefined {
  * 比对并刷新快照：首次（无快照/坏快照）只写不报；之后有差异返回一行提示，并把新清单写回去。
  * 永向调用方抛错：写不进快照只返回 `written: false`，下次 spawn 再试。
  */
-export function checkDepsTree(opts: { nodeModules: string; snapshotFile?: string; limit?: number }): {
+export function checkDepsTree(opts: { nodeModules: string; snapshotFile?: string; limit?: number; nowMs?: number }): {
 	notice?: string;
 	written: boolean;
 } {
 	const file = opts.snapshotFile ?? snapshotFileFor(opts.nodeModules);
-	const next = scanDepsTree(opts.nodeModules, opts.limit);
+	const limit = opts.limit ?? 20_000;
+	// TTL 快路径：显式 snapshotFile（自定义布局/单测）不走缓存，只缓存默认布局的生产路径。
+	const nowMs = opts.nowMs ?? Date.now();
+	if (!opts.snapshotFile) {
+		const hit = depsScanCache.get(`${fwd(opts.nodeModules)}\u0000${limit}`);
+		if (hit && nowMs - hit.at < DEPS_SCAN_TTL_MS) return { written: false };
+	}
+	const next = scanDepsTree(opts.nodeModules, limit);
+	if (!opts.snapshotFile) depsScanCache.set(`${fwd(opts.nodeModules)}\u0000${limit}`, { snapshot: next, at: nowMs });
 	// 旧位置（发布根）遗留的快照读一次当基线，写进新位置后再删掉：跨升级不丢「依赖树变过」这条信息。
 	const legacy = opts.snapshotFile || file === join(dirname(opts.nodeModules), SNAPSHOT_NAME)
 		? undefined
@@ -549,3 +575,4 @@ export function checkDepsTree(opts: { nodeModules: string; snapshotFile?: string
 	if (!opts.snapshotFile) pruneStaleSnapshots(opts.nodeModules, file);
 	return { notice, written };
 }
+

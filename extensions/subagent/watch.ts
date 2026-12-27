@@ -54,6 +54,10 @@ export interface WatchTask {
 	asking?: string;
 	/** 实际隔离档；queued/恢复前可能没有 */
 	isolation?: TaskIsolation;
+	/** 上一轮的上下文 token（含缓存读，内存每 ~500ms 刷新）；0 = 尚未测得（rpc 只在 message_end 写入） */
+	ctxTokens?: number;
+	/** 任务模型的上下文窗口（provider/id 经 modelRegistry 查得）；缺失/0 = 未知（旧 meta / 注册表查不到），此时不渲染占用列 */
+	contextWindow?: number;
 }
 
 /** 数据源：由 index.ts 注入，避免 watch.ts 依赖任务表 */
@@ -83,6 +87,8 @@ const DETAIL_ROWS = PANEL_ROWS;
 const MAX_BRIEF_LINES = 400;
 /** 列表里模型列的最大宽度；再长就截，不能把“正在干什么”挤没 */
 const TAG_WIDTH = 40;
+/** 上下文占用告警线：≥80% 用 warning 色（接近原生压缩阈值），其余用 dim。 */
+const CTX_WARN_RATIO = 0.8;
 
 // 用 new RegExp 而不用正则字面量：控制字符区间以 \uXXXX 转义明写（字面量里是 \x 写法），源码不落真实控制字符
 const CONTROL_CHARS = new RegExp("[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]", "g");
@@ -117,6 +123,38 @@ export function padTo(text: string, cols: number): string {
 	const body = widthOf(text) > cols ? clipTo(text, cols) : text;
 	const w = widthOf(body);
 	return w >= cols ? body : body + " ".repeat(cols - w);
+}
+
+/**
+ * 紧凑 token 数：<1000 原样，<100K 保留一位小数（.0 抹掉），≥100K 取整 K：
+ * 950→"950"、1000→"1K"、4500→"4.5K"、45000→"45K"、230000→"230K"。
+ * 非有限或 ≤0 一律 "0"（调用方已把这类值挡在渲染外，这里是兜底）。
+ */
+export function compactTokens(n: number): string {
+	if (!Number.isFinite(n) || n <= 0) return "0";
+	if (n < 1000) return String(Math.round(n));
+	const k = n / 1000;
+	if (k < 100) {
+		const s = k.toFixed(1);
+		return `${s.endsWith(".0") ? s.slice(0, -2) : s}K`;
+	}
+	return `${Math.round(k)}K`;
+}
+
+/**
+ * 占用列：tokens 与窗口都已知（且 >0）时给出 `ctx 4.5K/230K · 2%` 与颜色。
+ * tokens 0 = 尚未测得（rpc 只在 message_end 写入）、窗口缺失/0（旧 meta / 注册表查不到）= 未知——
+ * 任一情形返回 undefined，整行跳过这一列，不渲染 `?/0K` 这类残缺占位。
+ */
+function ctxOccupancy(task: WatchTask): { text: string; color: ThemeColor } | undefined {
+	const tokens = task.ctxTokens ?? 0;
+	const contextWindow = task.contextWindow ?? 0;
+	if (!Number.isFinite(tokens) || !Number.isFinite(contextWindow) || tokens <= 0 || contextWindow <= 0) return undefined;
+	const ratio = tokens / contextWindow;
+	return {
+		text: `ctx ${compactTokens(tokens)}/${compactTokens(contextWindow)} · ${Math.round(ratio * 100)}%`,
+		color: ratio >= CTX_WARN_RATIO ? "warning" : "dim",
+	};
 }
 
 /** 任务状态 → 颜色：done 绿、running/asking/nudging 黄、queued 灰，未知状态一律红 */
@@ -432,14 +470,19 @@ export class WatchOverlay {
 				// 固定 4 列：os=低权 ACL，txt=纯文本闸，rw=可写，- = 尚未 spawn/恢复前未知。
 				const modeLabel = task.isolation ? ISOLATION_META[task.isolation].short : "-";
 				const mode = ` ${th.fg("dim", padTo(modeLabel, 3))}`;
-				// 模型列：detail 先留足位置，模型再长也只截自己
+				// 占用列排在模型列之后、详情之前：空间紧时模型列先让位（tagRoom 先扣掉占用列宽度），
+				// 保证占用列要么完整显示、要么整列不出现，不会被裁成半截。
+				const occ = ctxOccupancy(task);
+				const occCell = occ ? `  ${th.fg(occ.color, occ.text)}` : "";
+				const occRoom = occ ? widthOf(occ.text) + 2 : 0;
+				// 模型列：detail 与占用列先留足位置，模型再长也只截自己
 				const tag = modelTag(task);
-				const tagRoom = tag ? Math.min(TAG_WIDTH, inner - HEAD - 16) : 0;
+				const tagRoom = tag ? Math.min(TAG_WIDTH, inner - HEAD - 16 - occRoom) : 0;
 				const tagText = tagRoom >= MODEL_MIN ? clipTo(tag, tagRoom) : "";
 				const tagCell = tagText ? `  ${th.fg("dim", tagText)}` : "";
-				const used = HEAD + (tagText ? widthOf(tagText) + 2 : 0) + 2;
+				const used = HEAD + (tagText ? widthOf(tagText) + 2 : 0) + occRoom + 2;
 				const detail = task.asking ? `awaiting answer: ${task.asking}` : (task.tool ?? "");
-				const body = ` ${marker}${th.fg("accent", padTo(task.agent, 10))}${state}${time}${mode}${tagCell}`;
+				const body = ` ${marker}${th.fg("accent", padTo(task.agent, 10))}${state}${time}${mode}${tagCell}${occCell}`;
 				// 只剩一两个字符的位置就不给 detail：一个孤零零的省略号比空白更像故障
 				const room = inner - used;
 				lines.push(room >= 6 ? `${body}  ${clipTo(detail, room)}` : body);

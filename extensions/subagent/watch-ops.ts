@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "../lib/host.ts";
 import { INJECT_TAIL_LINES } from "./subagent-panel.ts";
 import { readTailLines } from "./tail-read.ts";
-import { TERMINAL_STATES, type TaskRuntime } from "./types.ts";
+import { pendingDeliveryOf, pendingDeliveryToolLabel, TERMINAL_STATES, type TaskRuntime } from "./types.ts";
 import { WatchOverlay, panelWidth, type WatchSource, type WatchTask } from "./watch.ts";
 import type { StatusOps } from "./status-ops.ts";
 
@@ -17,19 +17,24 @@ export interface WatchHost {
 	order: string[];
 	statusOps: Pick<StatusOps, "locateTask">;
 	rev: () => number;
+	/** 任务模型（provider/id）的上下文窗口 token：查不到/未配置给 undefined，占用列不渲染 */
+	contextWindowOf?: (model: string | undefined) => number | undefined;
 }
 
 export function createWatchOps(host: WatchHost) {
 	/**
-	 * 列表数据：只给正在跑的任务。
-	 * 已结束的不再占列表——浮层是“现在在干什么”的窗口，历史结果看报告或 output.md。
+	 * 列表数据：正在跑的任务，以及终态但回执仍在等父代理消费/投递重试的任务。
+	 * 已结束且回执已消费的不再占列表——浮层是“现在在干什么”的窗口，历史结果看报告或 output.md。
 	 */
 	function watchTasks(): WatchTask[] {
 		const live: WatchTask[] = [];
 		const now = Date.now();
 		for (const id of host.order) {
 			const rt = host.tasks.get(id);
-			if (!rt || TERMINAL_STATES.has(rt.meta.state)) continue;
+			if (!rt) continue;
+			const terminal = TERMINAL_STATES.has(rt.meta.state);
+			const delivery = pendingDeliveryOf(rt.meta);
+			if (terminal && !delivery) continue;
 			live.push({
 				taskId: rt.meta.taskId,
 				agent: rt.meta.spec.agent,
@@ -38,9 +43,13 @@ export function createWatchOps(host: WatchHost) {
 				effort: rt.meta.thinking,
 				// 与 subagent_ops(status) 同一 startedAt > 0 守卫：坏 meta（startedAt=0）时 elapsed 记 0，防 now-0 出几十亿秒
 				elapsedMs: rt.startedAt > 0 ? (rt.endedAt ?? now) - rt.startedAt : 0,
-				tool: rt.currentToolDetail ?? rt.currentTool,
+				tool: terminal ? pendingDeliveryToolLabel(rt.meta, delivery === "retry" ? "retry" : "awaiting") : (rt.currentToolDetail ?? rt.currentTool),
 				asking: rt.meta.pending?.question,
 				isolation: rt.meta.isolation,
+				// 占用列数据：ctxTokens 每 ~500ms 随 tick 刷新；窗口查不到（旧 meta / 注册表没有）
+				// 时给 undefined，watch.ts 整列不渲染，不画 `?/0K`
+				ctxTokens: rt.ctxTokens,
+				contextWindow: host.contextWindowOf?.(rt.meta.model),
 			});
 		}
 		return live;

@@ -13,6 +13,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readTailLines } from "./tail-read.ts";
 
 // ── 与 net-gate.cjs 共享的 env 契约（改动必须两边同步）──────────────
 
@@ -346,15 +347,15 @@ export function applyNetEnvPatch(target: Record<string, string | undefined>, res
 	Object.assign(target, result.env);
 }
 
-/** 任务结束后给用户看的拒绝摘要（0 条返回 undefined，不打扰） */
+/**
+ * 任务结束后给用户看的拒绝摘要（0 条返回 undefined，不打扰）。
+ * 尾部读：拒绝日志随任务长跑增长，旧路径整文件 readFileSync 只为取样例——改为只读尾部的
+ * 最新 `limit` 行（复用 tail-read 的 readTailLines），样例取最新而非最老；尾部截断时总量
+ * 只报「≥N」，不假装知道全量。行序保持日志原序（窗口内从旧到新）。
+ */
 export function netDenialNotice(logPath: string, limit = 3): string | undefined {
-	let text: string;
-	try {
-		text = readFileSync(logPath, "utf8");
-	} catch {
-		return undefined;
-	}
-	const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+	const tail = readTailLines(logPath, limit);
+	const lines = tail?.lines.filter((line) => line.trim().length > 0) ?? [];
 	if (lines.length === 0) return undefined;
 	const samples: string[] = [];
 	let loopbackDenied = false;
@@ -367,10 +368,10 @@ export function netDenialNotice(logPath: string, limit = 3): string | undefined 
 		} catch {
 			samples.push(line.slice(0, 80));
 		}
-		if (samples.length >= limit) break;
 	}
+	const total = tail?.truncated ? `≥${samples.length}` : String(samples.length);
 	const hint = loopbackDenied
 		? "；本机地址被拦：若这是模型端点或本地 MCP，加 \"allowLoopback\": true 或把该 host:port 写进 allow"
 		: "";
-	return `net-gate 拦截 ${lines.length} 个请求：${samples.join("；")}；完整日志 ${logPath}${hint}`;
+	return `net-gate 拦截 ${total} 个请求：${samples.join("；")}；完整日志 ${logPath}${hint}`;
 }

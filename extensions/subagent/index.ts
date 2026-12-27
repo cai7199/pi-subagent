@@ -25,8 +25,8 @@ import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktre
 import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
 import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
-import { LOWPRIV_UNSUPPORTED_LINE, SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, lowPrivSupported, runLowPrivSetupAsync, setupActionFor, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
-import { readSubagentConfig } from "./config.ts";
+import { LOWPRIV_UNSUPPORTED_LINE, SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, lowPrivSupported, runLowPrivSetupAsync, setupActionFor, setupErrorNote, setupSkipNote, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
+import { clampRunning, readSubagentConfig } from "./config.ts";
 import { customTypeOf, formatElapsedMs, formatTokens, Injector, stateLabel } from "./inject.ts";
 import {
 	NUDGE_PROMPT,
@@ -53,6 +53,7 @@ import {
 	PARAM_OPS_TASK_ID,
 	PARAM_TASKS,
 	PARAM_TASKS_CWD,
+	PARAM_TASKS_DELIVERY,
 	PARAM_TASKS_THINKING,
 	SHORTCUT_F2_DESCRIPTION,
 	SUBAGENT_NAMESPACE,
@@ -105,9 +106,10 @@ import { createWatchOps } from "./watch-ops.ts";
 import { createRecover } from "./recover.ts";
 import { createDispatch } from "./dispatch.ts";
 import { createFinalize } from "./finalize.ts";
-import { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, formatElapsed, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
+import { MAX_FINAL_RESETS, canResetFinal, finalGraceMs, finishInjectionIsCurrent, formatElapsed, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
 import { MAX_RETAINED_TASKS, pickEvictableTaskIds } from "./retention.ts";
-export { MAX_FINAL_RESETS, canResetFinal, clampRunning, finalGraceMs, finishInjectionIsCurrent, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines } from "./task-utils.ts";
+export { MAX_FINAL_RESETS, canResetFinal, finalGraceMs, finishInjectionIsCurrent, isNoiseStderr, runtimeAgentSpec, statusReasonSpan, stopArtifactLines } from "./task-utils.ts";
+export { clampRunning } from "./config.ts";
 import { WIDGET_KEY, renderWidget, rightText, type Paint } from "./widget.ts";
 import { bindStatusRowChange, hasStatusRowConsumer, setRightText } from "../lib/status-row.ts";
 import { NO_PAINT, renderAsking, renderRecovered, widgetRows, widgetSignature } from "./subagent-panel.ts";
@@ -115,7 +117,8 @@ export { stoppedHeader } from "./subagent-panel.ts";
 import { changedFilesBetween, createWorktree, coversPath, detectWipedInBranch, exportPatch, exportPatchFromBranch, exportPatchScoped, exportPatchScopedWorktree, foreignSessionRoots, mergeWorktree, reclaimFinishedTasks, reclaimWorktree, readSeedSize, selectPatchPaths, validateWorktreeGitPointer } from "./worktree.ts";
 import { indexRoots, sweepMergedBranches, trackSweep } from "./sweep.ts";
 import { pruneTaskBranches, renderPrunePrompt } from "./prune.ts";
-import { createWorkspacePresence } from "./presence.ts";
+import { createWorkspacePresence, presenceCommunicationHint } from "./presence.ts";
+import { installQuestionNote } from "./question-note.ts";
 export { drainStartupSweep, sweepMergedBranches } from "./sweep.ts";
 export { renderPrunePrompt, renderPruneSummary } from "./prune.ts";
 
@@ -123,9 +126,11 @@ export { renderPrunePrompt, renderPruneSummary } from "./prune.ts";
 
 /**
  * 同时跑几个子进程。每个子代理是完整的 pi 进程（实测：模型流式输出时 ≈1 核、峰值 ~0.5GB），
- * 默认 6 个；机器核数少或有其他重活时可以压 `PI_SUBAGENT_MAX_RUNNING`（1~8）。
+ * 默认 6 个；解析顺序：`subagent.json` 的 `maxRunning`（1~8 的整数）> env `PI_SUBAGENT_MAX_RUNNING` > 默认 6，
+ * 范围校验统一走 clampRunning；键缺失时行为与旧版完全一致。
  */
-const MAX_RUNNING = clampRunning(process.env.PI_SUBAGENT_MAX_RUNNING);
+const fileMaxRunning = readSubagentConfig().maxRunning;
+const MAX_RUNNING = clampRunning(fileMaxRunning !== undefined ? String(fileMaxRunning) : process.env.PI_SUBAGENT_MAX_RUNNING);
 
 /**
  * 本次扩展加载的实例身份。/reload 会重新求值这个模块，于是换一个新 id。
@@ -140,8 +145,6 @@ const LOG_KEEP_BYTES = 4 * 1024 * 1024;
 const LOG_LINE_MAX = 2000;
 /** 状态轮询间隔：1s 足够；500ms 换来的只是和主线程抢时长 */
 const TICK_MS = 1000;
-/** meta.json 最短重写间隔：token 数字每秒都在变，但那是显示值，不值得每次都落盘 */
-const META_WRITE_MS = 2000;
 /** 子进程 stderr 里已知的无害噪音 */
 
 /** 由父扩展强制注入子进程的工具与扩展（agent md 关不掉）；三角色（explorer / worker / reviewer）一律齐备 */
@@ -180,6 +183,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// 主路径是 spawn 时 --no-extensions + 只 -e 声明过的扩展；这条是兜底。
 	if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
+	// 用户消息带问号时附一条一次性隐藏提醒（见 question-note.ts）。
+	installQuestionNote(pi);
+
 	// L0 行为规则走扩展级注册：工具转 codemode 隐藏后不再声明，工具级 promptGuidelines 不进 <rules>；
 	// 常驻规则（含 MAX_RUNNING 插值）留在扩展级，与旧工具级规则等价且与 --tools 无关。
 	registerPromptGuidelines(pi, "subagent", subagentPromptGuidelines(MAX_RUNNING));
@@ -188,7 +194,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 	const dir = agentsDir();
 	const loaded = loadAgentRoster(dir);
-	const workspacePresence = createWorkspacePresence();
+	const workspacePresence = createWorkspacePresence({
+		communicationHint: () => {
+			try {
+				return presenceCommunicationHint(typeof pi.getAllTools === "function" ? pi.getAllTools() : undefined);
+			} catch {
+				return undefined;
+			}
+		},
+	});
 	pi.on("before_agent_start", () => workspacePresence.beforeAgentStart());
 	const tasks = new Map<string, TaskRuntime>();
 	const order: string[] = [];
@@ -355,7 +369,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		(file === "stdout" ? entry.out : entry.err).push(body);
 	}
 
-	/** 每个任务的上次落盘时刻，配合 META_WRITE_MS 做写节流 */
+	/** 历史进度落盘节流表；现在 token/currentTool 只留在内存显示（完成时统一写 meta），表保留用于任务刮擦清理 */
 	const lastMetaWrite = new Map<string, number>();
 
 	/** 每个任务一对日志攒写器：stdout 是 token 级事件流，逐行同步落盘会把主进程写死 */
@@ -804,6 +818,28 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		return model?.provider && model?.id ? `${model.provider}/${model.id}` : undefined;
 	}
 
+	/** contextWindow 缓存：面板每拍刷新 × 每个任务都会查一次，同一 provider/id 只查一次注册表。
+	 *  只缓存查到的正值；查不到不进表（模型可能晚些才注册好，负结果不缓存）。 */
+	const contextWindowCache = new Map<string, number>();
+	/** 任务模型（provider/id）的上下文窗口 token；模型未知/注册表没有/未配置 → undefined，占用列不渲染。 */
+	function contextWindowOf(model: string | undefined): number | undefined {
+		if (!model) return undefined;
+		const trimmed = model.trim();
+		const idx = trimmed.indexOf("/");
+		if (idx <= 0) return undefined; // 没有 provider 段或 provider 为空：定位不了，不猜
+		const cached = contextWindowCache.get(trimmed);
+		if (cached !== undefined) return cached;
+		const provider = trimmed.slice(0, idx);
+		const id = trimmed.slice(idx + 1);
+		// 走 lateCtxRead：浮层可能在 ctx 作废后才刷新，safeRead 把「读不到」降级成 undefined
+		const found = lateCtxRead((hostCtx) => hostCtx.modelRegistry.find(provider, id))?.contextWindow;
+		if (typeof found === "number" && Number.isFinite(found) && found > 0) {
+			contextWindowCache.set(trimmed, found);
+			return found;
+		}
+		return undefined;
+	}
+
 	function timeoutOf(rt: TaskRuntime): number {
 		return specOf(rt)?.timeoutMs ?? 600_000;
 	}
@@ -850,7 +886,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 	function markReporting(rt: TaskRuntime): void {
 		if (rt.meta.state === "reporting") return;
-		if (setState(rt, "reporting")) note(rt, "[report] subagent report accepted");
+		if (setState(rt, "reporting")) {
+			note(rt, "[report] subagent report accepted");
+			if (lateCtxRead((hostCtx) => hostCtx.isIdle()) === false) {
+				note(rt, "[delivery] parent is busy; receipt waits for its current step to finish");
+			}
+		}
 	}
 
 	/** 子代理与 ask_parent 同步阻塞，父侧在这里把问题取出来推到主会话 */
@@ -932,6 +973,82 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		return dispatchCtx;
 	}
 
+	function deliveryErrorText(error: unknown): string {
+		const raw = error instanceof Error ? error.message : String(error ?? "unknown error");
+		const flat = raw.replace(/\s+/g, " ").trim();
+		return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat || "unknown error";
+	}
+
+	/** sendMessage 成功返回（已交宿主队列/会话）才算 delivered，但不等于父模型已消费。 */
+	function markDeliveryQueued(rt: TaskRuntime): void {
+		rt.meta.delivered = true;
+		rt.meta.deliveryQueuedAt = new Date().toISOString();
+		delete rt.meta.deliveryError;
+		delete rt.meta.deliveryFailedAt;
+		persist(rt);
+		const parentBusy = lateCtxRead((hostCtx) => hostCtx.isIdle()) === false;
+		note(
+			rt,
+			parentBusy
+				? "[delivery] handed to parent session; parent is busy, receipt waits for the next step"
+				: "[delivery] handed to parent session; awaiting model consumption",
+		);
+	}
+
+	/** Injector 同步发送失败：写进 meta 并在首次失败时提示用户；重试成功会清掉错误标记。 */
+	function recordDeliveryFailure(rt: TaskRuntime, error: unknown): void {
+		const message = deliveryErrorText(error);
+		const first = !rt.meta.deliveryError;
+		rt.meta.deliveryError = message;
+		rt.meta.deliveryFailedAt = new Date().toISOString();
+		rt.meta.deliveryAttempts = (rt.meta.deliveryAttempts ?? 0) + 1;
+		persist(rt);
+		if (first) {
+			note(rt, `[delivery] send failed: ${message}; retrying`);
+			notify(widgetUi, `subagent ${rt.meta.taskId}: receipt delivery failed (${message}); retrying`, "warning");
+		}
+	}
+
+	/** 检测父代理请求里是否已经带上了子代理完成回执（custom 消息里的 <subagent id=...>）。 */
+	function markDeliveryConsumedFromMessages(messages: unknown): void {
+		if (!Array.isArray(messages)) return;
+		const pending = new Map<string, TaskRuntime>();
+		for (const rt of tasks.values()) {
+			if (rt.meta.deliveryQueuedAt && !rt.meta.deliveryConsumedAt) pending.set(rt.meta.taskId, rt);
+		}
+		if (pending.size === 0) return;
+		for (let i = messages.length - 1; i >= 0 && pending.size > 0; i -= 1) {
+			const raw = messages[i] as { customType?: unknown; content?: unknown } | null | undefined;
+			if (!raw || typeof raw.customType !== "string" || !raw.customType.startsWith("subagent-")) continue;
+			let text = "";
+			if (typeof raw.content === "string") text = raw.content;
+			else if (Array.isArray(raw.content)) {
+				text = raw.content
+					.map((part) => {
+						if (typeof part === "string") return part;
+						if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+							return (part as { text: string }).text;
+						}
+						return "";
+					})
+					.join("\n");
+			}
+			if (!text) continue;
+			const re = /<subagent\s+[^>]*\bid="([^"]+)"/g;
+			let match: RegExpExecArray | null;
+			while ((match = re.exec(text)) !== null) {
+				const taskId = match[1];
+				if (!taskId) continue;
+				const rt = pending.get(taskId);
+				if (!rt) continue;
+				rt.meta.deliveryConsumedAt = new Date().toISOString();
+				persist(rt);
+				note(rt, "[delivery] parent model consumed receipt");
+				pending.delete(taskId);
+			}
+		}
+	}
+
 	// ── 收尾 ──────────────────────────────────────────────────────
 
 	// 收尾信号：置终态的同一步唤醒等待者，别再叠一层轮询（上游 watch 800ms 一拍，
@@ -967,6 +1084,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_start", () => statusOps.resetPollGuard());
 	pi.on("input", () => statusOps.resetPollGuard());
+	// 父代理下一次模型请求真正带上完成回执时，把投递状态从“已交给宿主”推进到“已被消费”。
+	pi.on("context", (event) => {
+		try {
+			markDeliveryConsumedFromMessages((event as { messages?: unknown } | undefined)?.messages);
+		} catch {
+			/* 只读观察，失败不影响请求 */
+		}
+	});
 
 	const mergeOp = createMergeOp(statusOps);
 	// 正在被 resume 接手的任务：在此之前已发起的收尾不得再投停止回执（见 finishInjectionIsCurrent）
@@ -1108,7 +1233,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		clearOwnerLock(rt.dir);
 
 		flushLogs(rt.meta.taskId); // 先把攒着的日志落盘，否则最后几秒的事件会丢
-		refreshWidget(undefined, true); // 终态不上状态行：立即清空右侧文本
+		refreshWidget(undefined, true); // 收尾时先清一次旧摘要；待父消费/投递重试的任务由后续 tick 按 widgetRows 显示
 		// 收尾的 git 与注入全部放异步：导出补丁要跑 git（~0.2s），同步会把 TUI 卡一下。
 		// .catch 兜底：既有调用点不 await，返回值被忽略时不能冒出 unhandled rejection
 		const taskId = rt.meta.taskId;
@@ -1325,6 +1450,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		shuttingDown: () => shuttingDown,
 		claimInjection: (rt, attempt) => claimInjection(rt, attempt),
 		releaseInjection: (rt, token) => releaseInjection(rt, token),
+		markDeliveryQueued: (rt) => markDeliveryQueued(rt),
+		recordDeliveryFailure: (rt, error) => recordDeliveryFailure(rt, error),
 		persist: (rt) => persist(rt),
 		releaseSlot: () => {
 			running = Math.max(0, running - 1);
@@ -1353,6 +1480,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		order,
 		statusOps,
 		rev: () => watchRev,
+		contextWindowOf,
 	});
 	const recoverOps = createRecover({
 		tasks,
@@ -1365,6 +1493,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		makeRuntime: (meta, paths) => makeRuntime(meta, paths),
 		claimInjection: (rt, attempt) => claimInjection(rt, attempt),
 		releaseInjection: (rt, token) => releaseInjection(rt, token),
+		markDeliveryQueued: (rt) => markDeliveryQueued(rt),
+		recordDeliveryFailure: (rt, error) => recordDeliveryFailure(rt, error),
 	});
 	const dispatchOps = createDispatch({
 		specs: loaded.specs,
@@ -1436,22 +1566,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			if (rt.meta.state !== "running" && rt.meta.state !== "asking" && rt.meta.state !== "nudging" && rt.meta.state !== "final") continue;
 			const handle = handles.get(id);
 			if (!handle) continue;
-			// 只在数字真变了才落盘：500ms 无条件重写 meta.json 等于每秒 2~8 次磁盘写
-			const changed =
-				rt.outTokens !== handle.outTokens ||
-				rt.ctxTokens !== handle.ctxTokens ||
-				rt.currentTool !== handle.currentTool ||
-				rt.currentToolDetail !== handle.currentToolDetail;
-			if (!changed) continue;
+			// token/currentTool 是纯展示进度：只留在内存供状态行/面板读取，不每 2s 重写 meta.json + index.json。
+			// 崩溃恢复不依赖它们（resume 会清零重算），真正的状态变化由 setState/finish 等路径自己 persist。
 			rt.outTokens = (rt.tokenBase ?? 0) + handle.outTokens;
 			rt.ctxTokens = handle.ctxTokens;
 			rt.currentTool = handle.currentTool;
 			rt.currentToolDetail = handle.currentToolDetail;
-			// 数字变了但落盘不必跟着变：2s 一次已经比画面刷新快
-			const now = Date.now();
-			if (now - (lastMetaWrite.get(id) ?? 0) < META_WRITE_MS) continue;
-			lastMetaWrite.set(id, now);
-			persist(rt);
 		}
 		flushLogs();
 		pruneRetainedTasks();
@@ -1499,6 +1619,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			if (rt.softTimer) clearTimeout(rt.softTimer);
 			if (rt.finalTimer) clearTimeout(rt.finalTimer);
 		}
+		// injector 的重试定时器是同一类“旧定时器”：停掉后旧运行时不再向已关闭的会话注入；
+		// 未回执条目留在 pending，下一次 session_start 的 revive + recover 接手（claim 已在盘上）。
+		injector.dispose();
 		killAll();
 		await workspacePresence.sessionShutdown();
 	});
@@ -1541,8 +1664,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		notify(ctx.ui, "等待 Windows UAC 授权…", "info");
 		const run = await runLowPrivSetupAsync();
 		const after = await verifyLowPrivSetupAsync();
-		if (after.status === "ready") return "低权隔离已启用";
-		return run.ok ? "隔离验证失败，已保留内置命令和路径检查" : "配置未完成，已保留内置命令和路径检查";
+		const skipNote = setupSkipNote(run.skips);
+		if (after.status === "ready") return "低权隔离已启用" + skipNote;
+		if (run.ok) return "隔离验证失败" + skipNote + "，已保留内置命令和路径检查";
+		return "配置未完成：" + setupErrorNote(run) + skipNote + "，已保留内置命令和路径检查";
 	};
 
 	const setupCommand = {
@@ -1596,6 +1721,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 									[...THINKING_LEVELS.map((level) => Type.Literal(level)), Type.Literal("")],
 									{ description: PARAM_TASKS_THINKING },
 								),
+							),
+							delivery: Type.Optional(
+								Type.Union([Type.Literal("steer"), Type.Literal("followUp")], { description: PARAM_TASKS_DELIVERY }),
 							),
 						}),
 						{ minItems: 1, maxItems: MAX_TASKS_PER_CALL },
@@ -1696,14 +1824,26 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			ctx.ui?.notify?.("subagent-prune: nothing needs a decision", "info");
 			return;
 		}
-		// 注入失败会按 Injector 语义回退 pending；成功才给人一行确认，免得命令看起来没反应
-		void injector.queue("subagent-prune", prompt).then(() => {
-			ctx.ui?.notify?.("subagent-prune: the branch list was handed to the model", "info");
-		});
+		// 注入失败会按 Injector 语义回退 pending 自动重试；成功才给人一行确认，失败首次也提示
+		let pruneFailureNotified = false;
+		void injector
+			.queue("subagent-prune", prompt, {
+				onFailure: (error) => {
+					if (pruneFailureNotified) return;
+					pruneFailureNotified = true;
+					ctx.ui?.notify?.(`subagent-prune: delivery failed (${deliveryErrorText(error)}); retrying`, "warning");
+				},
+			})
+			.then(() => {
+				ctx.ui?.notify?.("subagent-prune: the branch list was handed to the model", "info");
+			});
 	}
 
 
 	pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
+		// 同实例重新进会话（/new 不换模块）：解除 injector 拦截，未回执条目自动续上退避重试，
+		// 否则上一次 session_shutdown 的 dispose 会让整个实例的注入永久哑火。
+		injector.revive();
 		try {
 			dispatchCtx = ctx;
 			await recoverOps.recover(ensureScope(ctx));
@@ -1838,11 +1978,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			const token = claimInjection(rt, rt.meta.attempt);
 			if (!token) continue;
 			try {
-				const queued = injector.queue(customTypeOf(rt.meta.spec.agent), renderRecovered(rt, rt.dir));
+				const queued = injector.queue(customTypeOf(rt.meta.spec.agent), renderRecovered(rt, rt.dir), {
+					onFailure: (error) => recordDeliveryFailure(rt, error),
+					delivery: rt.meta.spec.delivery,
+				});
 				void queued
 					.then(() => {
-						rt.meta.delivered = true;
-						persist(rt);
+						markDeliveryQueued(rt);
 					})
 					.catch(() => {
 						/* 发送失败由 Injector 重排 */

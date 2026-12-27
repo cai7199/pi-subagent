@@ -93,6 +93,8 @@ export function readTailLines(file: string, n: number, opts?: ReadTailOptions): 
 	const headCut = offset > 0;
 	let window = text.split(/\r?\n/);
 	if (headCut) window = window.slice(1); // 首行是半行：整行不完整（且多字节字符可能被切半），直接丢
+	// 文件以换行结尾时 split 会多出一个末尾空串：它不是一行内容，不占 n 行名额。
+	while (window.length > 0 && window[window.length - 1] === "") window.pop();
 	// 切了头就一定是截断：窗口外的内容没读到，跟剩几行无关（旧判据只看 window.length===n，
 	// 剩余行数少于 n 时会错报“未截断”，调用方就不加省略号，读者误以为看到了全部输出）
 	const truncated = headCut || window.length > n;

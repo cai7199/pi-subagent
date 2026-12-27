@@ -9,6 +9,7 @@
  */
 
 import type { ExtensionAPI } from "../lib/host.ts";
+import type { SubagentDelivery } from "./types.ts";
 import {
 	SUMMARY_MISSING_TEXT,
 	moreInReportText,
@@ -406,22 +407,57 @@ export function composeInjection(header: string, f: InjectionFacts): string {
 	return lines.join("\n");
 }
 
+/** 发送失败重试的基础间隔（ms）：50→100→200… 每次连续失败翻倍，到 INJECT_RETRY_MAX_MS 封顶，避免热循环 */
+export const INJECT_RETRY_BASE_MS = 50;
+/** 发送失败重试间隔的上限（ms） */
+export const INJECT_RETRY_MAX_MS = 5000;
+
+/** 第 N 次连续发送失败（N 从 0 起）后的重试间隔（ms）：base→base×2→…→max 封顶。纯函数，测试可注入参数。 */
+export function nextRetryDelay(failures: number, base: number = INJECT_RETRY_BASE_MS, max: number = INJECT_RETRY_MAX_MS): number {
+	return Math.min(base * 2 ** failures, max);
+}
+
+export interface InjectorOptions {
+	/** 覆盖基础重试间隔（ms），默认 INJECT_RETRY_BASE_MS（测试可注入短延时） */
+	retryDelayMs?: number;
+	/** 覆盖重试间隔上限（ms），默认 INJECT_RETRY_MAX_MS */
+	maxRetryDelayMs?: number;
+}
+
+export interface InjectorQueueHooks {
+	/** 同步发送失败时回调（每次失败都会调用；用于把错误写进任务状态/UI） */
+	onFailure?: (error: unknown, failures: number) => void;
+	/** 完成回执投递方式：steer（默认，下一模型步骤插入）或 followUp（等父代理自然收尾） */
+	delivery?: SubagentDelivery;
+}
+
 /** 同 tick 合并 + 逐条发送 */
 export class Injector {
 	private readonly pi: ExtensionAPI;
-	private pending: Array<{ kind: InjectKind; text: string; resolve: () => void }> = [];
+	private readonly retryBaseMs: number;
+	private readonly retryMaxMs: number;
+	private pending: Array<{ kind: InjectKind; text: string; resolve: () => void; onFailure?: InjectorQueueHooks["onFailure"]; delivery?: SubagentDelivery }> = [];
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	/** 连续 flush 失败次数：决定重试间隔；全成功一次后归 0 */
+	private failures = 0;
+	/** session_shutdown 之后、session_start revive 之前：拦截新注入，pending 条目留给下一轮 recover */
+	private inert = false;
 
-	constructor(pi: ExtensionAPI) {
+	constructor(pi: ExtensionAPI, options: InjectorOptions = {}) {
 		this.pi = pi;
+		this.retryBaseMs = options.retryDelayMs ?? INJECT_RETRY_BASE_MS;
+		this.retryMaxMs = options.maxRetryDelayMs ?? INJECT_RETRY_MAX_MS;
 	}
 
 	/** Push a message. The returned Promise resolves when the message was successfully sent;
-	 *  on send failure the item is re-queued and the Promise stays pending until a later flush succeeds. */
-	queue(kind: InjectKind, text: string): Promise<void> {
+	 *  on send failure the item is re-queued and retried automatically with bounded backoff,
+	 *  no external queue/flush/turn_end trigger needed.
+	 *  While inert (session_shutdown → revive 之间) 不登记，返回永久 pending 的 Promise（claim 保留，由下一轮 recover 接手）。 */
+	queue(kind: InjectKind, text: string, hooks?: InjectorQueueHooks): Promise<void> {
+		if (this.inert) return new Promise<void>(() => {});
 		let resolveFn: () => void = () => {};
 		const p = new Promise<void>(r => { resolveFn = r; });
-		this.pending.push({ kind, text, resolve: resolveFn });
+		this.pending.push({ kind, text, resolve: resolveFn, onFailure: hooks?.onFailure, delivery: hooks?.delivery });
 		if (this.timer) return p;
 		this.timer = setTimeout(() => {
 			this.timer = undefined;
@@ -431,17 +467,21 @@ export class Injector {
 	}
 
 	flush(): void {
+		if (this.inert) return;
 		const batch = this.pending;
 		this.pending = [];
 		if (batch.length === 0) return;
-		// 同 kind 合并为一条，不同 kind 各发一条
-		const merged = new Map<InjectKind, Array<{ text: string; resolve: () => void }>>();
+		// 同 kind + 同 delivery 合并为一条；不同 kind 或投递方式各发一条
+		type PendingItem = (typeof this.pending)[number];
+		const merged = new Map<string, { kind: InjectKind; delivery?: SubagentDelivery; items: Array<{ text: string; resolve: () => void; onFailure?: InjectorQueueHooks["onFailure"]; delivery?: SubagentDelivery }> }>();
 		for (const item of batch) {
-			const list = merged.get(item.kind) ?? [];
-			list.push({ text: item.text, resolve: item.resolve });
-			merged.set(item.kind, list);
+			const key = `${item.kind}\u0000${item.delivery ?? "steer"}`;
+			const group = merged.get(key) ?? { kind: item.kind, delivery: item.delivery, items: [] };
+			group.items.push({ text: item.text, resolve: item.resolve, onFailure: item.onFailure, delivery: item.delivery });
+			merged.set(key, group);
 		}
-		for (const [kind, items] of merged) {
+		const failed: PendingItem[] = [];
+		for (const { kind, delivery, items } of merged.values()) {
 			const body = truncateForInjection(items.map(i => i.text).join("\n\n"), INJECT_HARD_LIMIT);
 			try {
 				this.pi.sendMessage(
@@ -450,14 +490,58 @@ export class Injector {
 						content: [{ type: "text", text: body }],
 						display: true,
 					},
-					{ triggerTurn: true },
+					delivery === "followUp" ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
 				);
 				// 成功：回执每条消息
 				for (const i of items) i.resolve();
-			} catch {
-				// 失败：不丢，按 kind 放回 pending，由下一次 queue/flush/补投重试
-				for (const i of items) this.pending.push({ kind, text: i.text, resolve: i.resolve });
+			} catch (error) {
+				// 失败：不丢，放回 pending；由 scheduleRetry 挂有界退避的自动重试
+				const failures = this.failures + 1;
+				for (const i of items) {
+					failed.push({ kind, text: i.text, resolve: i.resolve, onFailure: i.onFailure, delivery: i.delivery });
+					if (i.onFailure) {
+						try {
+							i.onFailure(error, failures);
+						} catch {
+							/* 观察者回调失败不能影响重试 */
+						}
+					}
+				}
 			}
 		}
+		if (failed.length > 0) {
+			this.pending.push(...failed);
+			this.scheduleRetry();
+		} else {
+			this.failures = 0;
+		}
+	}
+
+	/** 发送失败后挂下一次重试（有界退避）。已有在飞 timer（queue 的 0ms 立即 flush 或更早挂的重试）时不叠加。
+	 *  重试 timer unref：进程没有别的活跃句柄时，pending 重试不拖住进程退出——条目留在盘上 claim，由下一轮 recover 接手。 */
+	private scheduleRetry(): void {
+		if (this.inert || this.timer) return;
+		const delay = nextRetryDelay(this.failures, this.retryBaseMs, this.retryMaxMs);
+		this.failures += 1;
+		const t = setTimeout(() => {
+			this.timer = undefined;
+			this.flush();
+		}, delay);
+		t.unref?.();
+		this.timer = t;
+	}
+
+	/** session_shutdown：停掉重试定时器并拦截新注入；pending 条目与其回执 Promise 原样保留（未投递的 claim 由下一轮 recover / 补投接手）。
+	 *  /reload 或进程退出后，旧运行时的定时器不会继续向已关闭的会话注入。 */
+	dispose(): void {
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+		this.inert = true;
+	}
+
+	/** session_start 同实例重新进会话（/new 不换模块）：解除拦截；pending 条目自动续上有界退避重试。 */
+	revive(): void {
+		this.inert = false;
+		if (this.pending.length > 0) this.scheduleRetry();
 	}
 }

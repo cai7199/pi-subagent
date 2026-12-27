@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkDepsTree, depsDirOfCli, formatGuardLine, guardReport, releasesRootOf, resolveDepsDir, type GuardReport, type Runner } from "./deps-guard.ts";
-import { releaseStaleLeases } from "./acl-lease.ts";
+import { releaseStaleLeasesOnce } from "./acl-lease.ts";
 import { lowPrivRoleFor, type IsolationRole } from "./isolation-capability.ts";
 import { isLowPrivFallback, lowPrivConfigFromEnv, prepareLowPrivSpawn, type LowPrivPrepared } from "./lowpriv-runtime.ts";
 import { readSubagentConfig } from "./config.ts";
@@ -802,8 +802,8 @@ const realRunner: Runner = (file, args) => {
 	}
 };
 
-// 回收早期版本可能遗留在父账户依赖目录上的 deny 租约。
-releaseStaleLeases(realRunner);
+// 陈旧租约回收不再发生在模块顶层（import 即同步扫租约目录、残留多时 spawn icacls 阻塞启动）：
+// 推迟到 writeGuardLine 里经 releaseStaleLeasesOnce 惰性执行，每个进程至多一次。
 
 /** 守卫报告（探测卷/租约，不改磁盘）；paths.log 只是它的持久化副本。 */
 export function computeGuardReport(plan: WorkerSpawnPlan, run: Runner = realRunner, taskToken = false): GuardReport | undefined {
@@ -822,9 +822,11 @@ export function computeGuardReport(plan: WorkerSpawnPlan, run: Runner = realRunn
 	return report;
 }
 
-/** 记录本次派发使用的守卫到 paths.log 首行；返回同一份内存报告（写失败返回 undefined）。 */
+/** 记录本次派发使用的守卫到 paths.log 首行；返回同一份内存报告（写失败返回 undefined）。
+ * 同时是陈旧 ACL 租约的惰性回收入口：本进程首次实际派发时（至多一次）清理崩溃残留的 deny 租约。 */
 export function writeGuardLine(plan: WorkerSpawnPlan, run: Runner = realRunner, taskToken = false): GuardReport | undefined {
 	try {
+		releaseStaleLeasesOnce(run);
 		const { taskDir } = plan;
 		const report = computeGuardReport(plan, run, taskToken);
 		if (!taskDir || !report) return undefined;

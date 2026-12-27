@@ -11,7 +11,7 @@ import type { SubagentContext } from "./context.ts";
 import { formatTokens, stateLabel } from "./inject.ts";
 import { readIndex, readJson as readJsonFile, readMeta, resolveTaskId, taskDirFor, taskPaths } from "./state.ts";
 import { formatElapsed, statusReasonSpan, stopArtifactLines, textResult } from "./task-utils.ts";
-import { TERMINAL_STATES, type TaskMeta, type TaskRuntime } from "./types.ts";
+import { deliveryModeOf, TERMINAL_STATES, type TaskMeta, type TaskRuntime } from "./types.ts";
 
 /** 窗口内状态没变时，第二次起的 status 不再重排整张表，只回一句「没变，别轮询」。
  *  结果由 inject.ts 的 triggerTurn 推送；盯着 status 连查拿不到新信息，只会烧掉回合。
@@ -24,7 +24,30 @@ export const STATUS_REPEAT_WINDOW_MS = 30_000;
  *  tool_call / agent_start / input 钩子里；本模块的 resetPollGuard 负责清账。 */
 export const STATUS_POLL_LIMIT = 3;
 
-/** 决定「状态是否真的变了」的指纹：只认任务集合 + 运行时状态 + 待回答提问 + 软催收尾。
+/** 完成回执投递阶段（与 report 的 blocked/request_changes 交付状态是两回事）：
+ *  accepted(终态但未交宿主) → awaiting(已交宿主、父模型尚未消费) → consumed；失败重试单独标 retry。 */
+function deliveryTraceOf(meta: TaskMeta): "" | "pending" | "retry" | "awaiting" | "sent" | "consumed" {
+	if (meta.deliveryConsumedAt) return "consumed";
+	if (meta.deliveryError) return "retry";
+	if (meta.delivered) return meta.deliveryQueuedAt ? "awaiting" : "sent";
+	return TERMINAL_STATES.has(meta.state) ? "pending" : "";
+}
+
+function deliveryTraceLabel(meta: TaskMeta): string {
+	const trace = deliveryTraceOf(meta);
+	if (!trace) return "";
+	const followUp = deliveryModeOf(meta) === "followUp" ? " (followUp)" : "";
+	if (trace === "retry") {
+		const raw = (meta.deliveryError ?? "send failed").replace(/\s+/g, " ").trim();
+		return ` · delivery: retry (${raw.length > 60 ? `${raw.slice(0, 59)}…` : raw})${followUp}`;
+	}
+	if (trace === "awaiting") return ` · delivery: awaiting parent${followUp}`;
+	if (trace === "sent") return ` · delivery: sent${followUp}`;
+	if (trace === "consumed") return ` · delivery: consumed${followUp}`;
+	return ` · delivery: pending${followUp}`;
+}
+
+/** 决定「状态是否真的变了」的指纹：只认任务集合 + 运行时状态 + 待回答提问 + 软催收尾 + 投递阶段。
  *  currentTool / 已耗时 / token 数的变化不算——那正是轮询会盯上的噪声。 */
 function statusSignature(ctx: SubagentContext): string {
 	return ctx.order
@@ -32,7 +55,7 @@ function statusSignature(ctx: SubagentContext): string {
 			const rt = ctx.tasks.get(id);
 			if (!rt) return id;
 			const pending = rt.meta.pending ? `q${rt.meta.pending.n}` : "";
-			return `${id}:${rt.meta.state}:${pending}:${rt.meta.softAt ? "s" : ""}`;
+			return `${id}:${rt.meta.state}:${pending}:${rt.meta.softAt ? "s" : ""}:${deliveryTraceOf(rt.meta)}:${deliveryModeOf(rt.meta)}`;
 		})
 		.join("|");
 }
@@ -92,7 +115,8 @@ export function createStatusOps(ctx: SubagentContext) {
 			// 不带这一格，唯一能巡检的那一面就看不出两者差别（实机 t2-c939 就这样被读成“已经交齐”）。
 			const delivery = deliveryFlagOf(rt.dir);
 			const report = delivery ? ` · report: ${delivery}` : "";
-			return `${id} · ${rt.meta.spec.agent} · ${stateLabel(rt.meta.state)}${report} · ${elapsed}${ctx.budgetSpan(rt)} · ${formatTokens(rt.outTokens)} out${tail}${reason}${asking}${wrapUp}`;
+			const trace = deliveryTraceLabel(rt.meta);
+			return `${id} · ${rt.meta.spec.agent} · ${stateLabel(rt.meta.state)}${report}${trace} · ${elapsed}${ctx.budgetSpan(rt)} · ${formatTokens(rt.outTokens)} out${tail}${reason}${asking}${wrapUp}`;
 		});
 		const hidden = ctx.order.length - shown.length;
 		// 退场不等于丢失：这些任务还在，能按 id 续跑或丢弃，所以这行要说清去哪找
@@ -141,10 +165,11 @@ export function createStatusOps(ctx: SubagentContext) {
 
 	/** subagent_ops 的 interrupt 支（原 subagent_interrupt）：只认本进程任务表 */
 	async function opInterrupt(rawId: string) {
-		const taskId = opTaskId(rawId);
+		const known = knownTaskIds();
+		const taskId = opTaskId(rawId, known);
 		const rt = ctx.tasks.get(taskId);
 		if (!rt) {
-			return textResult(noTaskText(taskId), true);
+			return textResult(noTaskText(taskId, known), true);
 		}
 		if (TERMINAL_STATES.has(rt.meta.state)) {
 			return textResult(`${taskId} is already ${stateLabel(rt.meta.state)}`);
@@ -152,9 +177,17 @@ export function createStatusOps(ctx: SubagentContext) {
 		return textResult(await stopTask(rt, { wait: true, deliver: false }));
 	}
 
+	/** taskId → 上次找到的目录（index 扫根的结果缓存；命中先确认 meta 仍可读，任务被删/搬家时自动失效重扫） */
+	const taskDirCache = new Map<string, string>();
 	function locateTask(taskId: string): { rt?: TaskRuntime; meta: TaskMeta; dir: string } | undefined {
 		const rt = ctx.tasks.get(taskId);
 		if (rt) return { rt, meta: rt.meta, dir: rt.dir };
+		const cachedDir = taskDirCache.get(taskId);
+		if (cachedDir !== undefined) {
+			const cachedMeta = readMeta(taskPaths(cachedDir));
+			if (cachedMeta) return { meta: cachedMeta, dir: cachedDir };
+			taskDirCache.delete(taskId);
+		}
 		const current = ctx.scope();
 		if (!current) return undefined;
 		// 落盘任务的目录可能不在会话根，而在「被派活仓库」的 git 目录下（index.json 的 root 字段，或产物账本指出的根）；
@@ -163,7 +196,10 @@ export function createStatusOps(ctx: SubagentContext) {
 			const entry = readIndex(root).find((e) => e.taskId === taskId);
 			const dir = taskDirFor(entry?.root, root, taskId);
 			const meta = readMeta(taskPaths(dir));
-			if (meta) return { meta, dir };
+			if (meta) {
+				taskDirCache.set(taskId, dir);
+				return { meta, dir };
+			}
 		}
 		return undefined;
 	}
@@ -187,17 +223,17 @@ export function createStatusOps(ctx: SubagentContext) {
 	}
 
 	/** 调用方写的 id → 真实 id：唯一近似照收（`2-c939` → `t2-c939`）；解析不出就原样交回，
-	 *  由 locateTask / tasks 表裁决——落盘任务可能既不在账本也不在 index，不能在这里提前判死 */
-	function opTaskId(raw: string): string {
-		return resolveTaskId(raw, knownTaskIds()).id ?? raw.trim();
+	 *  由 locateTask / tasks 表裁决——落盘任务可能既不在账本也不在 index，不能在这里提前判死。
+	 *  known 可由调用方预先算一次传入（同一 handler 里 opTaskId/noTaskText 共用，免重复扫根）。 */
+	function opTaskId(raw: string, known: string[] = knownTaskIds()): string {
+		return resolveTaskId(raw, known).id ?? raw.trim();
 	}
 
 	/**
 	 * 找不到任务时的回执：解析得出来的名字直接点名，多命中列候选，全不中列本会话现有 id。
 	 * `No task 2-c939` 这种回执让调用方只能猜（实机就这样绕去手接 git apply），所以这里必须能照着改。
 	 */
-	function noTaskText(input: string): string {
-		const known = knownTaskIds();
+	function noTaskText(input: string, known: string[] = knownTaskIds()): string {
 		const { id, candidates } = resolveTaskId(input, known);
 		// 名字本身是账本里的，但它的任务目录没了（回收链整删过）：不说“你是不是想找它”，直接说事实
 		const listedButGone = known.includes(input.trim()) || (id !== undefined && known.includes(id));

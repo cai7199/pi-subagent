@@ -26,6 +26,8 @@ export interface RecoverHost {
 	makeRuntime: (meta: TaskMeta, paths: TaskPaths) => TaskRuntime;
 	claimInjection: (rt: TaskRuntime, attempt: number) => string | undefined;
 	releaseInjection: (rt: TaskRuntime, token: string) => void;
+	markDeliveryQueued: (rt: TaskRuntime) => void;
+	recordDeliveryFailure: (rt: TaskRuntime, error: unknown) => void;
 }
 
 export function createRecover(host: RecoverHost) {
@@ -77,11 +79,13 @@ export function createRecover(host: RecoverHost) {
 					const token = host.claimInjection(rt, meta.attempt);
 					if (token) {
 						try {
-							const queued = host.injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir));
+							const queued = host.injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir), {
+								onFailure: (error) => host.recordDeliveryFailure(rt, error),
+								delivery: meta.spec.delivery,
+							});
 							void queued
 								.then(() => {
-									meta.delivered = true;
-									try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
+									host.markDeliveryQueued(rt);
 								})
 								.catch(() => {
 									/* 发送失败由 Injector 重排；真 reject 释放 claim 后由下一轮补投 */
@@ -119,11 +123,13 @@ export function createRecover(host: RecoverHost) {
 			const token = host.claimInjection(rt, meta.attempt);
 			if (token) {
 				try {
-					const queued = host.injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir, resumeNote(meta)));
+					const queued = host.injector.queue(customTypeOf(meta.spec.agent), renderRecovered(rt, dir, resumeNote(meta)), {
+						onFailure: (error) => host.recordDeliveryFailure(rt, error),
+						delivery: meta.spec.delivery,
+					});
 					void queued
 						.then(() => {
-							meta.delivered = true;
-							try { writeMeta(taskPaths(dir), meta); } catch { /* ignore */ }
+							host.markDeliveryQueued(rt);
 						})
 						.catch(() => {
 							/* 发送失败由 Injector 重排 */

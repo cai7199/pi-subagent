@@ -202,8 +202,12 @@ export function denyReason(dir: string, config: AutoGitConfig): string | undefin
 	if (process.env.PI_CODING_AGENT_DIR && inside(dir, process.env.PI_CODING_AGENT_DIR)) return "pi agent directory";
 	if (/(^|[\\/])node_modules([\\/]|$)/i.test(key)) return "inside node_modules";
 	if (/(^|[\\/])\.git([\\/]|$)/i.test(key)) return "inside .git";
-	for (const entry of config.deny) {
-		if (inside(dir, expandUserPath(entry))) return `${CONFIG_DENY_PREFIX}${entry}`;
+	// 占位符在消费层统一展开：auto-git 与 subagent 都只传原始配置，两条路径共用同一份规则；
+	// 失效条目（变量未设/为空/残留占位符）在这里忽略，/auto-git status 另行按索引报出。
+	for (const rawEntry of config.deny) {
+		const expanded = expandDenyEntry(rawEntry);
+		if (expanded.value === undefined) continue;
+		if (inside(dir, expandUserPath(expanded.value))) return `${CONFIG_DENY_PREFIX}${expanded.value}`;
 	}
 	return undefined;
 }

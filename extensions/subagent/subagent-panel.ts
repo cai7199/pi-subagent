@@ -12,7 +12,7 @@ import { composeInjection, formatElapsedMs, formatHeader, tailLines, type Inject
 import { readTailLines } from "./tail-read.ts";
 import { fallbackNotes } from "./shared.ts";
 import { readJson as readJsonFile, taskPaths, type TaskPaths } from "./state.ts";
-import { TERMINAL_STATES, type TaskMeta, type TaskRuntime, type TaskState } from "./types.ts";
+import { pendingDeliveryOf, pendingDeliveryToolLabel, TERMINAL_STATES, type TaskMeta, type TaskRuntime, type TaskState } from "./types.ts";
 import { type Paint, type WidgetRow } from "./widget.ts";
 import { patchChanges, outsidePaths, promptSurfaces, type PatchChange } from "./worktree.ts";
 
@@ -38,19 +38,24 @@ export function stoppedHeader(header: string, state: TaskState, reason?: string)
 /** 主题不可得时的退化画刷（widget 永远渲染在实时主题下，这只是保险） */
 export const NO_PAINT: Paint = { fg: (_color, input) => input, bold: (input) => input };
 
-/** 活动任务 → 行；终态任务不上 widget（结果已经注入过） */
+/** 活动任务 → 行；终态任务默认不上 widget（结果已经注入过），但回执尚未被父模型消费或投递失败重试中的任务保留，
+ *  让“已验收 / 等待父代理当前步骤 / 投递重试”在状态行里可见；消费后自然消失。 */
 export function widgetRows(order: readonly string[], tasks: ReadonlyMap<string, TaskRuntime>): WidgetRow[] {
 	const rows: WidgetRow[] = [];
 	const now = Date.now();
 	for (const id of order) {
 		const rt = tasks.get(id);
-		if (!rt || TERMINAL_STATES.has(rt.meta.state)) continue;
+		if (!rt) continue;
+		const terminal = TERMINAL_STATES.has(rt.meta.state);
+		const delivery = pendingDeliveryOf(rt.meta);
+		if (terminal && !delivery) continue;
 		rows.push({
 			agent: rt.meta.spec.agent,
 			state: rt.meta.state,
 			model: rt.meta.model,
 			effort: rt.meta.thinking,
-			tool: rt.currentToolDetail ?? rt.currentTool,
+			tool: terminal ? pendingDeliveryToolLabel(rt.meta, delivery === "retry" ? "retry" : "awaiting") : (rt.currentToolDetail ?? rt.currentTool),
+			delivery,
 			// 与 subagent_ops(status) 同一 startedAt > 0 守卫：坏 meta（startedAt=0）时 elapsed 记 0，防 now-0 出几十亿秒
 			elapsedMs: rt.startedAt > 0 ? (rt.endedAt ?? now) - rt.startedAt : 0,
 			asking: rt.meta.pending?.question,
@@ -65,7 +70,7 @@ export function widgetRows(order: readonly string[], tasks: ReadonlyMap<string, 
  * 开着秒表的场景在浮层详情页，那里自己按秒刷新。 */
 export function widgetSignature(rows: WidgetRow[]): string {
 	return rows
-		.map((row) => `${row.agent}|${row.state}|${row.model ?? ""}|${row.effort ?? ""}|${row.tool ?? ""}|${row.asking ?? ""}|${row.isolation ?? ""}`)
+		.map((row) => `${row.agent}|${row.state}|${row.model ?? ""}|${row.effort ?? ""}|${row.tool ?? ""}|${row.asking ?? ""}|${row.isolation ?? ""}|${row.delivery ?? ""}`)
 		.join("\n");
 }
 
@@ -100,7 +105,9 @@ export function renderInjection(
 	});
 	const reason = state === "done" ? undefined : rt.meta.reason ?? "unknown";
 	const blocked = blockedPaths(paths);
-	const files = changes ?? (patch?.patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patch.patchFile) : []);
+	// 行内容只有 promptSurfaces（worker 报告）需要；其余只需 path/计数，用轻解析。
+	const wantsContent = Boolean(report) && rt.meta.spec.agent !== "explorer" && rt.meta.spec.agent !== "reviewer";
+	const files = changes ?? (patch?.patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patch.patchFile, { content: wantsContent }) : []);
 	return composeInjection(stoppedHeader(head, state, rt.meta.reason), {
 		...reportFacts(rt.meta.spec.agent, report, files),
 		declared: rt.meta.spec.paths,
@@ -231,7 +238,8 @@ export function renderRecovered(rt: TaskRuntime, dir: string, noteOverride?: str
 	});
 	const patchFile = existsSync(paths.patch) ? paths.patch : undefined;
 	const patchBytes = patchFile ? statSync(patchFile).size : undefined;
-	const files = patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patchFile) : [];
+	const wantsContent = Boolean(report) && rt.meta.spec.agent !== "explorer" && rt.meta.spec.agent !== "reviewer";
+	const files = patchFile && wantsPatchFiles(rt.meta, report) ? patchChanges(patchFile, { content: wantsContent }) : [];
 	return composeInjection(stoppedHeader(head, rt.meta.state, rt.meta.reason), {
 		...reportFacts(rt.meta.spec.agent, report, files),
 		outside: outsideOf(rt.meta, files),

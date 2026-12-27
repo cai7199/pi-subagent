@@ -23,10 +23,17 @@ export interface SetupReport {
 	reason?: string;
 }
 
+export interface SetupSkip {
+	root: string;
+	fs: string;
+}
+/** 被 setup 脚本跳过的非 NTFS 驱动器根（无安全描述符，icacls 只会空转/挂起）。 */
 export interface SetupRunResult {
 	ok: boolean;
 	status: number;
 	output: string;
+	skips: SetupSkip[];
+	error?: string;
 }
 
 export function setupScriptPath(): string {
@@ -143,14 +150,67 @@ export function buildSetupCommand(config: LowPrivRuntimeConfig | undefined): { f
 		"-Extensions", fileURLToPath(new URL("../", import.meta.url)), ...(tooling ? ["-Tooling", tooling] : []), ...(config?.tooling ? ["-PersistTooling"] : []),
 		...(writeRoots.length ? ["-WriteRoots", ...writeRoots] : [])] };
 }
-export async function runLowPrivSetupAsync(env = process.env, timeoutMs = 180000, platform: NodeJS.Platform = process.platform): Promise<SetupRunResult> {
+/** 解析 setup 脚本 stdout 里的 SETUP_SKIP=/SETUP_ERROR= 标记。纯函数，可单测。 */
+export function parseSetupOutput(stdout: string, stderr: string): { skips: SetupSkip[]; error?: string } {
+	const skips: SetupSkip[] = [];
+	let error: string | undefined;
+	for (const raw of (stdout + "\n" + stderr).split(/\r?\n/)) {
+		const line = raw.trim();
+		const skip = line.match(/^SETUP_SKIP=(.+)\|([A-Za-z0-9]+)$/);
+		if (skip) {
+			skips.push({ root: skip[1], fs: skip[2] });
+			continue;
+		}
+		const err = line.match(/^SETUP_ERROR=(.+)$/);
+		if (err) error = err[1].trim();
+	}
+	return { skips, error };
+}
+
+/**
+ * 被跳过的非 NTFS 驱动器根的用户提示，说清两条后果：
+ * ① 沙箱真跑起来时，该盘上的文件因无 ACL 授权而不可见；
+ * ② 若子代理的目标目录或 tooling 依赖树落在该盘，decideIsolation 的
+ *    target-fs/tooling-fs 检查失败，低权路径整体被拒、回退内置文本闸——
+ *    此时根本没有沙箱，该盘文件照旧可读（实测 2026-12-27 三探针全 text-only）。
+ */
+export function setupSkipNote(skips: SetupSkip[]): string {
+	if (!skips.length) return "";
+	const parts = skips.map(
+		(s) =>
+			`${s.root} (${s.fs}) 盘无访问控制，未授予驱动器级只读：其上文件在低权沙箱中不可见；子代理的目标目录或 tooling 依赖树落在该盘时，低权隔离不生效，派发回退内置文本闸`,
+	);
+	return "；注意：" + parts.join("；");
+}
+
+/** 把 setup 的失败原因（英文标记/超时）映射成一句中文提示。 */
+export function setupErrorNote(run: { output: string; error?: string }): string {
+	if (/timeout after \d+ms/.test(run.output)) return "等待超时（UAC 未点完或驱动器响应慢）";
+	const msg = run.error ?? "";
+	const known: Array<[RegExp, string]> = [
+		[/compile the AppContainer bridge/i, "AppContainer bridge 编译失败"],
+		[/register the application profile/i, "AppContainer 应用配置注册失败"],
+		[/provision read access/i, "运行时文件授权失败"],
+		[/grant read access/i, "驱动器级只读授权失败（UAC 被拒、驱动器拒绝或授权超时）"],
+		[/write grant timed out/i, "写入根授权超时"],
+		[/grant write access/i, "写入根授权失败"],
+		[/local model endpoints/i, "loopback 网络规则添加失败（UAC 被拒或未完成）"],
+	];
+	for (const [re, zh] of known) if (re.test(msg)) return zh;
+	return msg || "配置失败";
+}
+
+export async function runLowPrivSetupAsync(env = process.env, timeoutMs = 300000, platform: NodeJS.Platform = process.platform): Promise<SetupRunResult> {
 	if (!lowPrivSupported(platform)) {
-		return { ok: false, status: 1, output: "Windows AppContainer isolation is unavailable on this platform" };
+		return { ok: false, status: 1, output: "Windows AppContainer isolation is unavailable on this platform", skips: [] };
 	}
 	const launch = buildSetupCommand(lowPrivConfigFromEnv(env));
 	const result = await runCommand(launch.file, launch.args, timeoutMs, env);
+	const { skips, error } = parseSetupOutput(result.stdout, result.stderr);
 	if (result.status === 0) enableSubagentAcl();
-	return { ok: result.status === 0, status: result.status ?? 1, output: (result.stdout + result.stderr).trim() };
+	const out: SetupRunResult = { ok: result.status === 0, status: result.status ?? 1, output: (result.stdout + result.stderr).trim(), skips };
+	if (error) out.error = error;
+	return out;
 }
 export const verifyLowPrivSetupAsync = inspectLowPrivSetupAsync;
 

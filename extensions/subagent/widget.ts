@@ -36,6 +36,8 @@ export interface WidgetRow {
 	elapsedMs: number;
 	/** 等答复中的问题（已截断） */
 	asking?: string;
+	/** 收尾后仍在等父模型消费回执（awaiting）或投递失败重试中（retry） */
+	delivery?: "awaiting" | "retry";
 	/** 本任务实际使用的隔离档；queued/恢复前可能没有 */
 	isolation?: TaskIsolation;
 }
@@ -79,6 +81,10 @@ export function widgetHeader(rows: WidgetRow[], paint: Paint): string {
 	];
 	if (running > 0) parts.push(paint.fg("warning", `${running} running`));
 	if (done > 0) parts.push(paint.fg("success", `${done} done`));
+	const awaiting = rows.filter((r) => r.delivery === "awaiting").length;
+	const retrying = rows.filter((r) => r.delivery === "retry").length;
+	if (awaiting > 0) parts.push(paint.fg("warning", `${awaiting} awaiting parent`));
+	if (retrying > 0) parts.push(paint.fg("error", `${retrying} delivery retry`));
 	if (failed > 0) parts.push(paint.fg("error", `${failed} failed`));
 	// 只报非可写档：全 write 时不额外占位；两种只读混跑时都报，避免把 ACL 档误看成纯文本闸。
 	if (osReadonly > 0) parts.push(paint.fg("success", `${osReadonly} os-ro`));

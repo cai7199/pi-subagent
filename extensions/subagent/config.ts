@@ -101,12 +101,16 @@ export interface SubagentFileConfig {
 	acl?: boolean;
 	/** 额外可写目录；每项包含子树。相对路径按配置文件目录解析。 */
 	writeRoots?: string[];
+	/** 同时跑的子代理上限（1~8 的整数）；缺失或非法时回落 env PI_SUBAGENT_MAX_RUNNING。 */
+	maxRunning?: number;
 }
 
 export interface SubagentConfig {
 	agentsDir?: string;
 	acl: boolean;
 	writeRoots: string[];
+	/** 同时跑的子代理上限；文件缺失/非法时 undefined，由调用方回落 env/默认。 */
+	maxRunning?: number;
 	/** 实际读到/将要写入的配置文件；没有文件时 undefined。 */
 	file?: string;
 	/** 相对路径的基准目录（配置文件目录）。 */
@@ -115,6 +119,19 @@ export interface SubagentConfig {
 
 function stringField(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** 并发上限的唯一钳制出处：非法/越界回落 6，上限 8；文件 maxRunning 与 env PI_SUBAGENT_MAX_RUNNING 两条路都走它。 */
+export function clampRunning(raw: string | undefined): number {
+	const n = Number.parseInt(raw ?? "", 10);
+	if (!Number.isFinite(n) || n < 1) return 6;
+	return Math.min(n, 8);
+}
+
+/** 只认 clampRunning 认可的整数（钳制结果等于原值，即在 1~8 内）；非整数、越界、错类型一律归一为 undefined。 */
+function maxRunningField(value: unknown): number | undefined {
+	if (typeof value !== "number" || !Number.isInteger(value)) return undefined;
+	return clampRunning(String(value)) === value ? value : undefined;
 }
 
 export function normalizeSubagentFile(raw: unknown): SubagentFileConfig {
@@ -126,6 +143,7 @@ export function normalizeSubagentFile(raw: unknown): SubagentFileConfig {
 		writeRoots: Array.isArray(obj.writeRoots)
 			? obj.writeRoots.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
 			: undefined,
+		maxRunning: maxRunningField(obj.maxRunning),
 	};
 }
 
@@ -165,6 +183,7 @@ export function readSubagentConfig(onError?: (error: Error) => void): SubagentCo
 		agentsDir: normalized.agentsDir,
 		acl: normalized.acl === true,
 		writeRoots: normalizeRoots(normalized.writeRoots, dir),
+		maxRunning: normalized.maxRunning,
 		file,
 		dir,
 	};
@@ -217,6 +236,7 @@ export function parseSubagentConfig(text: string, base = process.cwd()): Subagen
 		agentsDir: normalized.agentsDir,
 		acl: normalized.acl === true,
 		writeRoots: normalizeRoots(normalized.writeRoots, base),
+		maxRunning: normalized.maxRunning,
 		dir: base,
 	};
 }

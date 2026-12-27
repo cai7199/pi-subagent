@@ -804,8 +804,13 @@ function parseSideLinePath(rest: string): string {
  * 路径优先级：`rename to`（新名）→ 块头 b 侧 → `+++ b/…` → `--- a/…`；全空则整块跳过（不产空路径条目）。
  * patch 文件缺失或读不出 → 返回 []（「没有改动清单」，不回退任何自报值）。
  * `<files>` 注入、report.md `## Changes`、以及后续 `<prompts>` 文案面判定共用这一份解析结果。
+ *
+ * options.content：是否把 `+`/`-` 行原文存进 addLines/remLines（默认 true，promptSurfaces 靠它算 growth/命中）。
+ * 只要 path/计数/status 的调用方（merge 选路径、prune 分类、非 worker 回执）传 false：
+ * 大 patch 不再把整段变更行存进内存数组。
  */
-export function patchChanges(patchFile: string): PatchChange[] {
+export function patchChanges(patchFile: string, options?: { content?: boolean }): PatchChange[] {
+	const withContent = options?.content !== false;
 	let text: string;
 	try {
 		text = readFileSync(patchFile, "utf8");
@@ -891,10 +896,10 @@ export function patchChanges(patchFile: string): PatchChange[] {
 		} else if (line.startsWith("Binary files ") && line.includes("differ")) cur.binary = true;
 		else if (line.startsWith("+") && !line.startsWith("+++")) {
 			cur.added += 1;
-			cur.addLines.push(line.slice(1));
+			if (withContent) cur.addLines.push(line.slice(1));
 		} else if (line.startsWith("-") && !line.startsWith("---")) {
 			cur.removed += 1;
-			cur.remLines.push(line.slice(1));
+			if (withContent) cur.remLines.push(line.slice(1));
 		}
 	}
 	commit();

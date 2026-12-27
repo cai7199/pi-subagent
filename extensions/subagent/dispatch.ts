@@ -6,7 +6,7 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionContext } from "../lib/host.ts";
-import { expandDenyEntries, gitEnabledOverride, loadConfig } from "../lib/repo-ensure.ts";
+import { gitEnabledOverride, loadConfig } from "../lib/repo-ensure.ts";
 import { unpackParam } from "../lib/tool-params.ts";
 import {
 	briefPathsOf,
@@ -71,6 +71,7 @@ export function createDispatch(host: DispatchHost) {
 				brief?: Partial<TaskBrief>;
 				cwd?: string;
 				thinking?: string;
+				delivery?: unknown;
 			}> = Array.isArray(unpacked) ? unpacked : [];
 			if (list.length === 0) {
 				return textResult("No tasks", true);
@@ -117,6 +118,10 @@ export function createDispatch(host: DispatchHost) {
 				// 键集判定仍按原始对象，拒派文案不变。与 briefError 独立，一起判一起报。
 				const keyError = taskKeyProblem(task as unknown as Record<string, unknown>);
 				if (keyError) problems.push(keyError);
+				const deliveryError = task.delivery === undefined || task.delivery === "steer" || task.delivery === "followUp"
+					? undefined
+					: 'delivery must be "steer" or "followUp"';
+				if (deliveryError) problems.push(deliveryError);
 
 				const rawPaths = briefPathsOf(taskBrief);
 
@@ -144,7 +149,7 @@ export function createDispatch(host: DispatchHost) {
 					if (!gitConfig) {
 						const loaded = loadConfig();
 						const enabled = gitEnabledOverride(ctx.sessionManager);
-						gitConfig = { ...loaded, enabled: enabled ?? loaded.enabled, deny: expandDenyEntries(loaded.deny).entries };
+						gitConfig = { ...loaded, enabled: enabled ?? loaded.enabled };
 					}
 					repoPlan = await planWorkerRepo(baseCwd, gitConfig);
 					if ("problem" in repoPlan) problems.push(repoPlan.problem);
@@ -254,6 +259,7 @@ export function createDispatch(host: DispatchHost) {
 						prompt: composeTaskBrief(taskBrief as TaskBrief),
 						cwd: baseCwd,
 						thinking: task.thinking,
+						delivery: task.delivery === "followUp" ? "followUp" : "steer",
 						worktree: spec.worktree,
 						paths: declaredPaths,
 						repoKey,

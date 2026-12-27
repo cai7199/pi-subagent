@@ -58,13 +58,47 @@ try {
         Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady } |
         ForEach-Object { $_.RootDirectory.FullName })
     $readAll = @($readAll | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
-    if ($readAll.Count -gt 0) {
+
+    # Non-NTFS volumes (exFAT/fat32) have no security descriptors: icacls there is a no-op that can
+    # stall for minutes, so detect and skip them up front (SETUP_SKIP= reports them to the UI).
+    # Roots that already carry the grant are skipped too, which keeps repeat runs UAC-free.
+    function Get-RootFs([string]$root) {
+        $letter = $root.Substring(0, 1)
+        $fs = $null
+        try { $fs = (Get-Volume -DriveLetter $letter -ErrorAction Stop | Select-Object -First 1).FileSystem } catch { }
+        if (-not $fs) { try { $fs = [IO.DriveInfo]::new($letter + ':').FileSystem } catch { } }
+        return $fs
+    }
+    function Test-RootGranted([string]$root, [string]$sid) {
+        try {
+            $sd = [IO.Directory]::GetAccessControl($root)
+            foreach ($rule in $sd.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $sid) { return $true }
+            }
+        } catch { }
+        return $false
+    }
+    $grantTargets = @()
+    foreach ($root in $readAll) {
+        $fs = Get-RootFs $root
+        if ($fs -and $fs -ine 'NTFS') {
+            Write-Output ('SETUP_SKIP=' + $root + '|' + $fs)
+            continue
+        }
+        if (Test-RootGranted $root $packageSid) { continue }
+        $grantTargets += $root
+    }
+    if ($grantTargets.Count -gt 0) {
         $grantScript = Join-Path $env:TEMP ('pi-subagent-read-' + [guid]::NewGuid().ToString('N') + '.ps1')
         try {
             $lines = @('$ErrorActionPreference="Continue"', '$ok = 0')
-            foreach ($root in $readAll) {
-                $lines += ("& icacls '" + $root + "' /grant '*" + $packageSid + ":(OI)(CI)RX'")
-                $lines += 'if ($LASTEXITCODE) { Write-Warning "read grant failed: ' + $root + '" } else { $ok++ }'
+            foreach ($root in $grantTargets) {
+                # Watchdog: a wedged drive must not hang the elevated step; each icacls is capped.
+                $argline = "'" + '"' + $root + '"' + ' /grant *' + $packageSid + ':(OI)(CI)RX' + "'"
+                $lines += ('$p = Start-Process -FilePath icacls -ArgumentList ' + $argline + ' -PassThru -WindowStyle Hidden')
+                $lines += '$done = $p.WaitForExit(45000)'
+                $lines += ('if (-not $done) { $p.Kill(); Write-Warning "read grant timed out: ' + $root + '" }')
+                $lines += ('elseif ($p.ExitCode) { Write-Warning "read grant failed: ' + $root + '" } else { $ok++ }')
             }
             $lines += 'if ($ok -eq 0) { exit 1 }'
             [IO.File]::WriteAllLines($grantScript, $lines, (New-Object System.Text.UTF8Encoding($false)))
@@ -83,10 +117,19 @@ try {
     }
     if ($WriteRoots) {
         foreach ($root in $WriteRoots) {
+            $wfs = Get-RootFs $root
+            if ($wfs -and $wfs -ine 'NTFS') {
+                # A non-NTFS write root cannot hold the ACL; a recursive icacls would just stall.
+                Write-Output ('SETUP_SKIP=' + $root + '|' + $wfs)
+                continue
+            }
             if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
             # Explicit write roots: grant M recursively once; runtime only adds the root and relies on inheritance.
-            & icacls $root /grant ('*' + $packageSid + ':(OI)(CI)M') /T | Out-Null
-            if ($LASTEXITCODE) { throw ('Unable to grant write access: ' + $root) }
+            # The watchdog keeps a wedged or very large volume from hanging the whole setup.
+            $warg = "'" + '"' + $root + '"' + ' /grant *' + $packageSid + ':(OI)(CI)M /T' + "'"
+            $wp = Start-Process -FilePath icacls -ArgumentList $warg -PassThru -WindowStyle Hidden
+            if (-not $wp.WaitForExit(150000)) { $wp.Kill(); throw ('write grant timed out: ' + $root) }
+            if ($wp.ExitCode) { throw ('Unable to grant write access: ' + $root + ' (exit ' + $wp.ExitCode + ')') }
         }
     }
     $check = Join-Path $env:SystemRoot 'System32\CheckNetIsolation.exe'

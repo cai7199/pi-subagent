@@ -87,6 +87,17 @@ export function currentDeadlineMs(taskDir: string, envRaw: string | undefined): 
 	return deadlineMsOf(envRaw);
 }
 
+/** 热路径（每次 tool_call）用的异步版本：语义同 currentDeadlineMs，不阻塞主事件循环。 */
+export async function currentDeadlineMsAsync(taskDir: string, envRaw: string | undefined): Promise<number> {
+	try {
+		const t = Date.parse((await readFile(join(taskDir, "deadline.txt"), "utf8")).trim());
+		if (Number.isFinite(t)) return t;
+	} catch {
+		/* 文件缺失或半写 → 回落 env */
+	}
+	return deadlineMsOf(envRaw);
+}
+
 const CHILD_OUTPUT_SCHEMA = Type.Object({
 	ok: Type.Boolean(),
 	text: Type.String(),
@@ -143,8 +154,8 @@ export default function subagentChildExtension(pi: {
 	// 不在安装时闭包捕获。只有确实存在截止时刻才装（env 解析得出，或父侧已落 deadline.txt）：
 	// 两者都没有 = 门本就不生效，装了只是每次 tool_call 空转一次，还会把 tool_call 钩子的注册计数搅乱。
 	if (pi.on && (deadlineMsOf(process.env.SUBAGENT_DEADLINE) > 0 || existsSync(join(taskDir, "deadline.txt")))) {
-		pi.on("tool_call", (event) => {
-			const deadlineMs = currentDeadlineMs(taskDir, process.env.SUBAGENT_DEADLINE);
+		pi.on("tool_call", async (event) => {
+			const deadlineMs = await currentDeadlineMsAsync(taskDir, process.env.SUBAGENT_DEADLINE);
 			return deadlineGateDecision(Date.now(), deadlineMs, String(event?.toolName ?? ""));
 		});
 	}
