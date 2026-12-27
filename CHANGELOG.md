@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.19 — 2026-12-27
+
+### Changed
+
+- `patchChanges(patchFile, { content: false })` skips storing added/removed line text for callers that only need paths/counts (merge-op path selection, prune classification, non-worker receipts); default keeps content for promptSurfaces.
+- `subagent_ops` task-id resolution computes `knownTaskIds()` once per handler and passes it to `opTaskId`/`noTaskText`; `locateTask` caches the discovered task dir (revalidated against meta, invalidated when gone).
+- `writePresenceEntry` is now async only (sync export removed; heartbeat path was already async).
+
+## 0.1.18 — 2026-12-27
+
+### Changed
+
+- deps-guard caches its dependency-tree scan per process for 5 minutes (notice is advisory, not a security boundary), so spawn and crash-retry no longer rescan every package synchronously; `clearDepsScanCache()` exposed for tests.
+- `netDenialNotice` reads only the tail of the denials log (latest `limit` samples instead of the oldest); total is reported as `≥N` when truncated, and the tail reader now ignores the trailing newline's empty slot.
+- Agent docs: extension tool `tools:`/`extensions:` naming rule now lives in the frontmatter key docs (`agents.ts`); worker scratch path wording fixed; reviewer.md "established checks" made concrete; worker skill-latch comment trimmed to the reason only.
+
+## 0.1.17 — 2026-12-27
+
+### Fixed
+
+- Rewrote the `/subagent-setup` skip note to state the dispatch-time consequence, verified with three live explorer dispatches (all fell back, none ran in the AppContainer): when the subagent's target directory or tooling dependency tree sits on a drive without access control, `decideIsolation` refuses the whole low-priv path and dispatch falls back to the built-in text gate — so no sandbox exists and that drive's files are readable as-is, not "invisible in the sandbox" as the old note claimed.
+
+## 0.1.16 — 2026-12-27
+
+### Changed
+
+- Low-privilege isolation setup skips non-NTFS drive roots up front: exFAT/fat32 volumes have no security descriptor, so their icacls grants are replaced by a `SETUP_SKIP=<root>|<fs>` marker instead of a stall (the grant would report success without persisting and could block for minutes behind the UAC prompt).
+- Repeat runs need no UAC prompts: drive roots that already carry the AppContainer grant are detected via .NET ACL read and skipped; elevated icacls calls run under a per-root watchdog (45 s read / 150 s write grant) that kills the stuck process instead of blocking, and the setup timeout default is 300 s.
+- `/subagent-setup` result lines now carry the parsed markers: a note listing drives without access control (their pre-existing files stay invisible to the low-priv sandbox) and a translated failure reason (UAC denial, grant timeout, bridge compile, loopback rule).
+
 ## 0.1.15 — 2026-12-24
 
 ### Changed
