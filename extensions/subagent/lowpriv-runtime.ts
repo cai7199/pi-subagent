@@ -94,6 +94,8 @@ export function readonlyArgPaths(args: string[], parentAgentDir: string | undefi
 	}
 	// 子代理技能按需发现（skill-latch 的 skill_search）读的是主代理整个技能库：库根目录整目录授只读，
 	// 否则 ACL 模式下子进程一读就被拒。与 -e/--skill 旧授权叠加而非替代（兼容旧定义里的显式技能路径）。
+	// 钉死耦合点：此处与 env 路径（skillDiscoveryEnv → skillLibraryRoots，skill-lib.ts:151/162）都用默认 options 推导根目录，
+	// 两处必须同步：将来任何一处改传 options（如传任务 cwd），另一处也要跟上，否则 SUBAGENT_SKILL_LIB 与读 ACL 会脱钩。
 	for (const dir of skillLibraryRoots(parentAgentDir)) consider(dir);
 	return { trees: [...trees], files: [...files] };
 }

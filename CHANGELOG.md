@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.21 — 2026-12-28
+
+### Fixed
+
+- Bundled `agents/reviewer.md` sample migrated to the on-demand skill channel: `skill-latch` added to `extensions`, `skill_search` added to `tools`, the deprecated `skills:` line removed, and the Method line now points at `skill_search` instead of a no-longer-existent available-skills list. Deployments without a user-level reviewer override no longer dispatch with a deprecation warning, zero skill access and an unsatisfiable prompt instruction.
+- Pinned the implicit coupling between the lowpriv ACL path and the `SUBAGENT_SKILL_LIB` env path: both call sites of `skillLibraryRoots` (lowpriv-runtime.ts and skill-lib.ts) now carry a comment requiring them to stay on the same default options.
+
 ## 0.1.20 — 2026-12-28
 
 ### Added
