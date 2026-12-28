@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 import type { FsKind, Runner } from "./deps-guard.ts";
 import { classifyVolumeFs, probeVolumeFsCached } from "./deps-guard.ts";
+import { skillLibraryRoots } from "./skill-lib.ts";
 import { agentDir } from "../lib/agent-dir.ts";
 import {
 	classifyPath,
@@ -64,7 +65,7 @@ export function seedLowPrivAgentConfig(parentAgentDir: string | undefined, child
 	}
 }
 
-/** 从 `-e/--skill` argv 里挑出父 agentDir 下的扩展/技能路径，授予低权只读。 */
+/** 从 `-e/--skill` argv 里挑出父 agentDir 下的扩展/技能路径，另加主代理技能库根目录（skill_search 按需发现要整库可读），授予低权只读。 */
 export function readonlyArgPaths(args: string[], parentAgentDir: string | undefined): { trees: string[]; files: string[] } {
 	const trees = new Set<string>();
 	const files = new Set<string>();
@@ -91,6 +92,9 @@ export function readonlyArgPaths(args: string[], parentAgentDir: string | undefi
 		if (arg === "-e" || arg === "--skill" || arg === "--extension") consider(args[i + 1] ?? "");
 		else if (arg.startsWith("--skill=") || arg.startsWith("--extension=")) consider(arg.slice(arg.indexOf("=") + 1));
 	}
+	// 子代理技能按需发现（skill-latch 的 skill_search）读的是主代理整个技能库：库根目录整目录授只读，
+	// 否则 ACL 模式下子进程一读就被拒。与 -e/--skill 旧授权叠加而非替代（兼容旧定义里的显式技能路径）。
+	for (const dir of skillLibraryRoots(parentAgentDir)) consider(dir);
 	return { trees: [...trees], files: [...files] };
 }
 

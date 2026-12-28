@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.20 — 2026-12-28
+
+### Added
+
+- `skill_search`: on-demand skill discovery for subagents — registered only under the `SUBAGENT=1` spawn marker, zero change on the main-agent prompt surface. Spawn now pushes `--no-skills` unconditionally and injects a one-line JSON library-root manifest (`SUBAGENT_SKILL_LIB`) so children search the parent's whole skill library; zero hits point at `ask_parent`.
+
+### Changed
+
+- The agent-md `skills:` key is a silent no-op replaced by a one-line deprecation warning (old mds keep parsing without error).
+- The root manifest aligns with pi 1.12's default skill roots and carries each parent package's `skills` filter patterns, so `!`-excluded skills (e.g. `!pi-lens-write-*`) stay invisible to children.
+- Builtin `worker` roster ships the channel (`skill-latch` extension + `skill_search` tool); shared skill helpers moved to `skill-lib.ts` (pure fs/path) to keep typebox out of bare-node tests.
+
 ## 0.1.19 — 2026-12-27
 
 ### Changed

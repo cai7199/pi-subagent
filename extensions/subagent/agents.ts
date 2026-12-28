@@ -16,6 +16,11 @@ import type { ExtensionContext } from "../lib/host.ts";
 import type { AgentLoadIssue, AgentSpec } from "./types.ts";
 import { lowPrivRoleFor } from "./isolation-capability.ts";
 import { BUILTIN_AGENT_SOURCES } from "./contract.ts";
+import { packageInstallDir } from "./skill-lib.ts";
+
+// 技能库根目录与 spawn env 住在 skill-lib.ts（纯 fs/path）：lowpriv-runtime 也要用，
+// 而它在裸 node 测试的 import 图里，不能经 agents.ts（会拖进 typebox）。对外表面不变。
+export { skillDiscoveryEnv, skillLibraryRoots } from "./skill-lib.ts";
 import { SOFT_NUDGE_RATIO as DEFAULT_SOFT_NUDGE_RATIO } from "./monitor.ts";
 
 // ── 常量 ────────────────────────────────────────────────────────────
@@ -182,9 +187,9 @@ const AGENT_FRONTMATTER_KEY_DOCS: ReadonlyArray<{ key: string; doc: string }> = 
 	{ key: "description", doc: "free text; unset = empty" },
 	{ key: "model", doc: "provider/model-id or model-id; unset = the parent session's model" },
 	{ key: "thinking", doc: `${THINKING_LEVELS.join("/")}; unset = the agent's own thinking level` },
-	{ key: "tools", doc: "comma/space separated tool names; unset = only the tools the harness injects. Extension tools (e.g. office__*) must also be named here, or they are dropped before registration and nothing — codemode scripts included — can call them." },
+	{ key: "tools", doc: "comma/space separated tool names; unset = only the tools the harness injects. Extension tools (e.g. office__*, and skill_search — the subagent skill-discovery tool from skill-latch) must also be named here, or they are dropped before registration and nothing — codemode scripts included — can call them." },
 	{ key: "extensions", doc: "comma/space separated extension names; unset = only the security extensions the harness injects. Naming an extension alone is not installing it: its tools register only when also named in tools (exposure=codemode only decides whether the model sees them directly)." },
-	{ key: "skills", doc: "comma/space separated skill names, or all / none; unset = none" },
+	{ key: "skills", doc: "deprecated (no-op): parsed for compatibility with old md, does nothing and spawns a deprecation warning — the child discovers skills on demand via skill-latch's skill_search over the parent's whole skill library" },
 	{ key: "context", doc: "none / all; unset = none" },
 	{ key: "timeout", doc: `seconds; unset = ${DEFAULT_TIMEOUT_MS / 1000}` },
 	{ key: "maxoutput", doc: `positive number; unset = ${DEFAULT_MAX_OUTPUT}` },
@@ -443,42 +448,6 @@ interface InstalledPackage {
 	entries: string[];
 }
 
-/**
- * settings.json 的 `packages` 条目 → 包目录。
- *
- * 三种写法都在用，且都能出现：
- * - 文件系统路径（仓库内置、third-party 哈希目录、`/abs/path`）—— 直接用；
- * - `npm:<name>[@version]` —— `pi install npm:x` 写进 settings 的就是这个字符串，不是路径；
- *   pi 自己把它装在 `<agentDir>/npm/node_modules/<name>`（`core/package-manager.js:1945`）；
- * - `git:<host>/<path>[#ref]` —— 落在 `<agentDir>/git/<host>/<path>`（`package-manager.js:1982`）。
- *
- * 不解析这两种前缀，用 npm/git 装的第三方包在子代理眼里就是「settings.json 里没有」，
- * 于是每个子代理都少一份被强制注入的安全拦截器。
- */
-function packageInstallDir(entry: string): string | undefined {
-	if (entry.startsWith("npm:")) {
-		const spec = entry.slice(4).trim();
-		if (spec.length === 0) return undefined;
-		// 去掉版本后缀，但保留 scope 的前导 @：@scope/name@1.2.3 → @scope/name；name@1.2.3 → name
-		const at = spec.lastIndexOf("@");
-		const name = at > 0 ? spec.slice(0, at) : spec;
-		return join(agentDir(), "npm", "node_modules", name);
-	}
-	if (entry.startsWith("git:")) {
-		const spec = entry
-			.slice(4)
-			.trim()
-			.replace(/^[a-z]+:\/\//i, "")
-			.replace(/\.git$/i, "");
-		const hashAt = spec.indexOf("#");
-		const bare = hashAt >= 0 ? spec.slice(0, hashAt) : spec;
-		const slash = bare.indexOf("/");
-		if (slash <= 0) return undefined;
-		return join(agentDir(), "git", bare.slice(0, slash), bare.slice(slash + 1));
-	}
-	return isAbsolute(entry) ? entry : resolve(agentDir(), entry);
-}
-
 function loadInstalledPackages(): Map<string, InstalledPackage> {
 	const map = new Map<string, InstalledPackage>();
 	const settingsFile = join(agentDir(), "settings.json");
@@ -587,57 +556,6 @@ export function resolveExtensionArgs(name: string, warnings: string[]): string[]
 	return [];
 }
 
-/**
- * 父会话系统提示里的技能表 → name : SKILL.md 绝对路径。
- *
- * 子进程带 `--no-extensions` 与 `--no-skills`，不会自己发现技能；父侧只能把
- * 「Pi 当前真的能加载的技能」按名字换成 `--skill <path>` 传下去。解析系统提示
- * 的 `<available_skills>` 是唯一不经宿主内部 API 的读法：用户从 npm/git 装了
- * 什么、项目里放了什么，父会话看到的就是这些。
- */
-export function parsePiSkills(systemPrompt: string): Map<string, string> {
-	const map = new Map<string, string>();
-	const block = /<skill>\s*<name>([\s\S]*?)<\/name>[\s\S]*?<location>([\s\S]*?)<\/location>\s*<\/skill>/g;
-	const unescape = (text: string) =>
-		text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) =>
-			name === "amp" ? "&" : name === "lt" ? "<" : name === "gt" ? ">" : name === "quot" ? '"' : "'",
-		);
-	for (const match of systemPrompt.matchAll(block)) {
-		const name = unescape(match[1]).trim();
-		const location = unescape(match[2]).trim();
-		if (name && location && !map.has(name)) map.set(name, location);
-	}
-	return map;
-}
-
-/**
- * skills 字段 → `--skill` 的绝对路径。
- *
- * 裸名字按「agent 相对 skills/ → 父会话公布的技能表 → 跳过」解析：公开包不自带技能，
- * 用户装了哪个技能就用哪个；缺了是常态，不刷 warning。显式路径写错仍报一行，
- * 那是用户自己写死的配置，不该静默。
- */
-export function resolveSkillPaths(spec: AgentSpec, warnings: string[], piSkills?: ReadonlyMap<string, string>): string[] {
-	const localRoot = resolve(dirname(spec.file), "..");
-	const out: string[] = [];
-	for (const raw of spec.skills) {
-		const explicit = isAbsolute(raw) || raw.includes("/") || raw.includes("\\");
-		let path: string | undefined;
-		if (isAbsolute(raw)) path = raw;
-		else if (explicit) path = resolve(localRoot, raw);
-		else {
-			const local = resolve(localRoot, "skills", raw);
-			path = existsSync(local) ? local : piSkills?.get(raw);
-		}
-		if (!path || !existsSync(path)) {
-			if (explicit) warnings.push(`agent "${spec.name}" declares skill path "${raw}" which does not exist, skipped`);
-			continue;
-		}
-		out.push(path);
-	}
-	return out;
-}
-
 // ── argv ────────────────────────────────────────────────────────────
 
 export interface BuildArgsOptions {
@@ -650,8 +568,6 @@ export interface BuildArgsOptions {
 	extraTools?: string[];
 	/** 强制加入的扩展（03 起：subagent-child） */
 	extraExtensions?: string[];
-	/** 父会话系统提示里公布的技能表（name → SKILL.md 绝对路径）；未传时只认 agent 相对的 skills/。 */
-	piSkills?: ReadonlyMap<string, string>;
 	warnings: string[];
 }
 
@@ -678,10 +594,14 @@ export function buildChildArgs(opts: BuildArgsOptions): string[] {
 	args.push("--model", opts.modelArg);
 	if (opts.thinkingArg) args.push("--thinking", opts.thinkingArg);
 
-	if (!spec.skillsAll) {
-		args.push("--no-skills");
-		for (const path of resolveSkillPaths(spec, opts.warnings, opts.piSkills)) args.push("--skill", path);
+	// skills: 键已废弃（no-op，解析只为兼容旧 md）：技能通道改按需发现，子进程用 skill-latch 的
+	// skill_search 枚举主代理整个技能库（SUBAGENT_SKILL_LIB env 给根目录），不再走 --skill 静态目录。
+	// --no-skills 恒开：原生清单对子进程无用，还每轮计费。旧 md 还写着 skills: 时给一行废弃警告——
+	// 静默丢技能与静默报错一样难查（评审 t2-c350 M2）。
+	if (spec.skills.length > 0 || spec.skillsAll) {
+		opts.warnings.push("skills: 键已废弃，技能改由 skill_search 按需发现；如需通道：extensions 加 skill-latch、tools 点名 skill_search");
 	}
+	args.push("--no-skills");
 
 	const extensions = [...spec.extensions];
 	for (const extra of opts.extraExtensions ?? []) if (!extensions.includes(extra)) extensions.push(extra);

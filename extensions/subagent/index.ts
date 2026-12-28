@@ -22,7 +22,7 @@ import { safeRead } from "../lib/safe-read.ts";
 import { registerPromptGuidelines } from "../lib/prompt-guidelines.ts";
 import { dropCodemodeToolsOnSessionStart } from "../lib/active-tools.ts";
 import { sweepOrphanedArtifactDirs, sweepOrphanedArtifacts, sweepOrphanedWorktrees, recordSweepEvent, SUBAGENT_SWEEP_LOG } from "./sweep-artifacts.ts";
-import { agentsDir, buildChildArgs, loadAgentRoster, parsePiSkills, piCliPath, resolveAgentSpec, resolveModel, THINKING_LEVELS } from "./agents.ts";
+import { agentsDir, buildChildArgs, loadAgentRoster, piCliPath, resolveAgentSpec, resolveModel, skillDiscoveryEnv, THINKING_LEVELS } from "./agents.ts";
 import { aclUnavailableNotice } from "./deps-guard.ts";
 import { claimDelivery, releaseDeliveryClaim } from "./delivery-claim.ts";
 import { LOWPRIV_UNSUPPORTED_LINE, SETUP_READY_NOTICE, disableLowPrivSetup, formatSetupStatus, inspectLowPrivSetup, inspectLowPrivSetupAsync, lowPrivSupported, runLowPrivSetupAsync, setupActionFor, setupErrorNote, setupSkipNote, verifyLowPrivSetupAsync } from "./lowpriv-setup.ts";
@@ -551,7 +551,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				// 重跑另起新会话：同一 session id 会让 Pi 恢复上一轮上下文，与「纯重跑」的设计相反
 				sessionId: (rt.meta.fallbacks ?? 0) > 0 ? `${rt.meta.taskId}-f${rt.meta.fallbacks}` : rt.meta.taskId,
 				sessionDir: paths.sessions,
-				piSkills: parsePiSkills(parentCtx.getSystemPrompt?.() ?? ""),
 				warnings,
 			});
 			rt.meta.warnings = [...warnings];
@@ -587,6 +586,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					SUBAGENT_WORKTREE: rt.meta.worktree,
 					// 必须写在 convergedEnv 之后：父侧会过滤所有 /^SUBAGENT_/i 继承键，子侧沙箱只认这个 env 名
 					SUBAGENT_SHELL: spec.shell ?? "write",
+					// 技能按需发现通道：SUBAGENT=1 marker + SUBAGENT_SKILL_LIB 库根目录清单（agents.ts skillDiscoveryEnv）。
+					// 裸 SUBAGENT 不被上面的 ^SUBAGENT_ 过滤器拦，但仍显式写入：marker 的来源是 spawn 侧，不是继承链。
+					...skillDiscoveryEnv(),
 					// 绝对收尾截止时刻（ISO，与子侧同时钟）：子侧 tool_call 门比对它，过期后只放行 `report`。
 					// 与硬超时同源（startedAt + timeoutOf）；子侧缺失 / 解析失败 = 门不生效、一律放行。
 					SUBAGENT_DEADLINE: new Date(rt.startedAt + timeoutOf(rt)).toISOString(),

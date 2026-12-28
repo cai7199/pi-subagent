@@ -962,8 +962,12 @@ export const ASK_PARENT_TOOL_DESCRIPTION =
 
 export const ASK_PARENT_PROMPT_SNIPPET = "Ask the caller a blocking question";
 
+// 「超出权限/能力 → ask_parent」那行落在这里（扩展级 rules 行，全子代理继承）：child.ts 给 ask_parent
+// 工具挂这些 guidelines，任何选中 ask_parent 的子代理都会在 <rules> 里拿到它（child-rules.ts 按工具名收集）；
+// 主代理从不注册 ask_parent，它的提示词面永远不出现这行。一行封顶；worker/explorer 正文不插同款行（跨节双计费）。
 export const ASK_PARENT_PROMPT_GUIDELINES = [
 	"Ask when the request is unclear, the repo no longer matches the brief, or a sandbox/permission refusal blocks you — do not route around it. Report what you ran and what came back, then ask. A failing test or type error is yours to diagnose. One question is cheaper than guessing.",
+	"If the task exceeds your permissions or capability — missing credentials, out-of-scope files, or a decision only the user can make — use ask_parent to report it to the main agent instead of guessing.",
 ];
 
 export const PARAM_ASK_QUESTION = "One self-contained question, including what you already know and the option you would pick.";
@@ -1397,16 +1401,15 @@ export const BUILTIN_AGENT_SOURCES: Readonly<Record<string, string>> = {
 description: Use when a change is self-contained: one deliverable, clear file scope, and a verifiable acceptance command. Runs in its own git worktree; returns the diff plus verification evidence.
 model: agnes/agnes-3.0-flash
 thinking: high
-tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, acp_context, office__docx, office__xlsx, office__pptx, office__pdf
-extensions: pi-lens, builtin:mcp, mcp-lazy, web-access, builtin:codemode, todo, write-guard, prompt-diet, context-manager, subagent-sandbox, cc-safety-net, office
+tools: read, ls, grep, find, powershell, edit, write, codemode, todo, lens_diagnostics, lens_diagnostic_mark, mcp__pi_web_access__*, mcp__context7__*, compress, acp_context, office__docx, office__xlsx, office__pptx, office__pdf, skill_search
+extensions: pi-lens, builtin:mcp, mcp-lazy, web-access, builtin:codemode, todo, write-guard, prompt-diet, context-manager, subagent-sandbox, cc-safety-net, office, skill-latch
 # prompt-diet 把挂载的第三方扩展提示词换成我们自己的（纯提示词节流，模型看不出区别）；
 # context-manager 给子代理自己的历史做压缩（T1/T2/T3 分层折叠），防上下文撑爆——子进程带 --no-extensions，
 # 不在这里点名就装不上；
-# 不带 skill-latch：子代理的「用户文字」是冻结的 brief，提醒几乎不触发；而 --tools 白名单
-# 又把它的 search_skills 过滤掉，压缩闸门只剩「读了技能正文就再也压不了」这一半。
-# 技能走原生清单（--skill 渲染的 <available_skills>，含绝对路径）+ read；codemode 扩展工具的点名规则见 agents.ts 的 tools/extensions 键文档。
+# skill-latch 已挂 + tools 点名 skill_search：子代理技能通道是按需发现（--tools 白名单是注册闸，
+# 不点名 = 注册前被丢）。latch/边界行照跑，压缩折走正文后 foldedBodyNote 会指回 skill_search 再发现；
+# skills: 键已废弃并从本名册删除（旧 md 再写它只得到一行废弃警告，见 agents.ts buildChildArgs）。
 # write-guard / cc-safety-net 是 harness 层、无提示词的拦截，模型无需知道其用法
-skills: test-anti-patterns receiving-code-review office ponytail writing chinese-documentation
 # context: none —— 不继承父会话注入的 AGENTS.md 之类，子代理只按 brief 干活
 context: none
 timeout: 1800
@@ -1421,7 +1424,7 @@ You do the work in your own git worktree of the caller's repository. The worktre
 
 **Not yours** — installs, publishes, credentials or git writes: one \`ask_parent\`, the parent does it. The uncommitted edits already in the tree belong to the parent — do not revert them.
 
-**Tools** — ${NAV_ANCHORS} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. If the available skills list has one relevant to this task, read it before acting.
+**Tools** — ${NAV_ANCHORS} Use \`edit\`/\`write\` for changes, \`powershell\` for searches and verification, checking \`exit_code\`. If a task fits a skill, \`skill_search\` finds it; read the SKILL.md before acting.
 
 **Verification** — Run the brief's focused acceptance check from this worktree using its documented runner. A behaviour change ships with its test; that check is where it runs. Report the observed result; do not claim an unrun check passed. Leave baseline/full-suite and explicitly caller-owned checks to the caller. An unrelated failure or missing dependency goes in \`not_covered\`; if it blocks your assigned acceptance, use \`blocked\`. Fix diagnostics caused by this change; do not repair pre-existing diagnostics or explore unrelated failures. A test asserts a value, not that it exists; never weaken, delete or skip existing checks to make the acceptance pass, and no test-only method on production classes. Reproduce a failure before changing code, one hypothesis per attempt: a third failed attempt means the design is wrong — report that in \`blocked_on\`, not a fourth patch.
 
@@ -1432,9 +1435,9 @@ model: agnes/agnes-3.0-flash
 thinking: medium
 tools: read, ls, grep, find, powershell, codemode, symbol_search, module_report, project_report, read_symbol, read_enclosing, effective_config, lens_diagnostics, ast_grep_search, ast_grep_outline, lsp_navigation, mcp__pi_web_access__*, mcp__context7__*, mcp__deepwiki__*, compress, acp_context
 extensions: pi-lens, builtin:mcp, web-access, prompt-diet, context-manager, mcp-lazy, builtin:codemode, subagent-sandbox, cc-safety-net
-# 不带 skill-latch：skills: none 让它的通道全成空转（清单空、提醒永不触发、全表返回空、提示行无行可报），
-# 而规矩行照收（约 130B）、工具面还多一个 search_skills——收益为零，代价全在。
-# （2026-11-19 删了压缩闸门，旧理由「读技能文件时冻结压缩」已不成立，只剩上面这些。）
+# skill-latch 不挂：explorer 是只读侦查，技能通道用不上——要就 extensions 加 skill-latch、
+# tools 点名 skill_search（--tools 白名单是注册闸，不点名 = 注册前被丢、零提示词变化）。
+# skills: 键已废弃（no-op），保留只为演示旧 md 兼容。
 skills: none
 context: none
 timeout: 900
