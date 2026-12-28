@@ -12,9 +12,7 @@ import {
 	loadAgentRoster,
 	loadAgentSpec,
 	parseAgentSpec,
-	parsePiSkills,
 	resolveExtensionArgs,
-	resolveSkillPaths,
 } from "../extensions/subagent/agents.ts";
 import { validateTaskBrief } from "../extensions/subagent/contract.ts";
 import { formatSetupStatus, lowPrivSupported } from "../extensions/subagent/lowpriv-setup.ts";
@@ -57,51 +55,6 @@ function installPackage(root: string, name: string, entry = "index.js"): string 
 	return dir;
 }
 
-test("parsePiSkills：解析 Pi 公布的技能表，反转义并保留第一个同名项", () => {
-	const prompt = `
-<available_skills>
-  <skill>
-    <name>demo-skill</name>
-    <description>Simulate &amp; check</description>
-    <location>C:/skills/demo/SKILL.md</location>
-  </skill>
-  <skill>
-    <name>demo-skill</name>
-    <location>C:/skills/other/SKILL.md</location>
-  </skill>
-  <skill>
-    <name>quoted</name>
-    <location>C:/skills/a&amp;b/SKILL.md</location>
-  </skill>
-</available_skills>`;
-	const skills = parsePiSkills(prompt);
-	assert.equal(skills.get("demo-skill"), "C:/skills/demo/SKILL.md");
-	assert.equal(skills.get("quoted"), "C:/skills/a&b/SKILL.md");
-	assert.equal(skills.size, 2);
-});
-
-test("resolveSkillPaths：agent 相对 skills/ 优先，其次父会话技能表，缺裸名字静默", () => {
-	const root = tempDir("pi-subagent-skills-");
-	const externalRoot = tempDir("pi-subagent-skills-external-");
-	const localSkill = writeSkill(root, "local-skill");
-	const externalSkill = writeSkill(externalRoot, "external-skill");
-	writeAgent(root, "probe", "skills: local-skill, external-skill, absent-skill");
-	const spec = loadAgentSpec("probe", join(root, "agents"));
-	const warnings: string[] = [];
-	const piSkills = new Map([["external-skill", externalSkill]]);
-	const paths = resolveSkillPaths(spec, warnings, piSkills);
-	assert.deepEqual(paths, [dirname(localSkill), externalSkill]);
-	assert.deepEqual(warnings, []);
-});
-
-test("resolveSkillPaths：显式路径写错仍报一行，绝对路径原样保留", () => {
-	const root = tempDir("pi-subagent-skill-path-");
-	const spec = parseAgentSpec("probe", `---\nskills: ./missing/SKILL.md\n---\n\nbody\n`, join(root, "agents", "probe.md"), "local");
-	const warnings: string[] = [];
-	assert.deepEqual(resolveSkillPaths(spec, warnings), []);
-	assert.match(warnings[0], /declares skill path/);
-});
-
 test("resolveExtensionArgs：已装包按精确名/pi- 前缀解析，未知裸名字静默", () => {
 	const root = tempDir("pi-subagent-ext-");
 	const safety = installPackage(root, "cc-safety-net");
@@ -123,13 +76,8 @@ test("resolveExtensionArgs：builtin 直传，显式缺失路径报一行", () =
 	assert.match(warnings[0], /extension path does not exist/);
 });
 
-test("buildChildArgs：技能从 Pi 表解析，强制安全扩展去重，始终 --no-extensions", () => {
+test("buildChildArgs：skills: 键废弃（无 --skill、一行废弃 warning），强制安全扩展去重，始终 --no-extensions", () => {
 	const root = tempDir("pi-subagent-args-");
-	const skillRoot = tempDir("pi-subagent-args-skill-");
-	const skillDir = join(skillRoot, "skills", "demo-skill");
-	mkdirSync(skillDir, { recursive: true });
-	const skill = join(skillDir, "SKILL.md");
-	writeFileSync(skill, "---\nname: demo-skill\ndescription: test\n---\n\nbody\n", "utf8");
 	writeAgent(
 		root,
 		"probe",
@@ -142,16 +90,15 @@ test("buildChildArgs：技能从 Pi 表解析，强制安全扩展去重，始�
 		modelArg: "test/model",
 		sessionId: "t1",
 		sessionDir: join(root, "sessions"),
-		piSkills: new Map([["demo-skill", skill]]),
 		warnings,
 	});
 	assert.ok(args.includes("--no-extensions"));
-	assert.ok(args.includes("--skill"));
-	assert.ok(args.includes(skill));
+	assert.ok(!args.includes("--skill"), "skills: 键废弃后不再下发 --skill");
+	assert.match(warnings[0], /skills: 键已废弃/);
 	assert.equal(args.filter((arg) => /sandbox\.ts$/.test(arg)).length, 1, "强制扩展不应重复");
 	assert.ok(args.some((arg) => /subagent[\\/]sandbox\.ts$/.test(arg)));
 	assert.equal(args[args.indexOf("--system-prompt") + 1], spec.body);
-	assert.deepEqual(warnings, []);
+	assert.equal(warnings.length, 1);
 });
 
 test("loadAgentRoster：随包 reviewer 可解析，agentsDir 落在包根 agents/", () => {
