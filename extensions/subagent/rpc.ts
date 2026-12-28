@@ -16,6 +16,8 @@ import { checkDepsTree, depsDirOfCli, formatGuardLine, guardReport, releasesRoot
 import { releaseStaleLeasesOnce } from "./acl-lease.ts";
 import { lowPrivRoleFor, type IsolationRole } from "./isolation-capability.ts";
 import { isLowPrivFallback, lowPrivConfigFromEnv, prepareLowPrivSpawn, type LowPrivPrepared } from "./lowpriv-runtime.ts";
+import type { WorkerSpawnPlan } from "./spawn-plan.ts";
+export type { WorkerSpawnPlan } from "./spawn-plan.ts";
 import { readSubagentConfig } from "./config.ts";
 import { SUBAGENT_ENV_KEY } from "../lib/identity.ts";
 import { NET_ENV } from "./net-policy.ts";
@@ -671,17 +673,7 @@ function agentStateDirOf(env: NodeJS.ProcessEnv): string {
 	return raw;
 }
 
-export interface WorkerSpawnPlan {
-	/** 最终 argv（permission flag 已插在最前；off 时与原 args 相同） */
-	args: string[];
-	/** 最终 env（on 时注入 PI_RELEASES 与带引号的权限 NODE_OPTIONS，不修改调用方对象） */
-	env: NodeJS.ProcessEnv;
-	/** permission model 是否启用（off = 不加任何 flag，行为与改动前一致） */
-	permission: "on" | "off";
-	/** 解析出的依赖树根（未解析出为 undefined，此时不注入 PI_RELEASES） */
-	depsDir?: string;
-	taskDir?: string;
-}
+// WorkerSpawnPlan 挪入 ./spawn-plan.ts（拆 rpc↔lowpriv-runtime 循环；导出面由顶部 re-export 保持）
 
 /**
  * worker spawn 的 argv/env 构造（纯函数，单测可直接断言）。

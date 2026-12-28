@@ -22,7 +22,8 @@ import { acquireAclLease } from "./acl-lease.ts";
 import { writeJson } from "./state.ts";
 
 /** 可注入的命令执行器：返回退出码与 stdout，异常可向上抛（由调用方决定是否吞）。 */
-export type Runner = (file: string, args: string[]) => { status: number; stdout: string };
+import type { Runner } from "./runner-types.ts";
+export type { Runner } from "./runner-types.ts";
 
 /** 卷文件系统类别：ntfs / refs 可加 ACL，other（exFAT/FAT*）不可，unknown 是探测失败。 */
 export type FsKind = "ntfs" | "refs" | "other" | "unknown";

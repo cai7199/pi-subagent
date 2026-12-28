@@ -18,7 +18,7 @@ import {
 } from "./isolation-capability.ts";
 import { launchLowPrivChild, serializeBridgeEnv } from "./lowpriv-launcher.ts";
 import { taskPaths } from "./state.ts";
-import type { WorkerSpawnPlan } from "./rpc.ts";
+import type { WorkerSpawnPlan } from "./spawn-plan.ts";
 
 import {
 	LOWPRIV_BRIDGE_VERSION,

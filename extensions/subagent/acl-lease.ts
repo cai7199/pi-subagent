@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Runner } from "./deps-guard.ts";
+import type { Runner } from "./runner-types.ts";
 
 interface Lease {
 	depsDir: string;
