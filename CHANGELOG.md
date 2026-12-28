@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.22 — 2026-12-28
+
+### Changed
+
+- Two in-package type-only circular imports split into independent leaf modules: `Runner` → `runner-types.ts` (breaks deps-guard↔acl-lease) and `WorkerSpawnPlan` → `spawn-plan.ts` (breaks rpc↔lowpriv-runtime); original export surfaces preserved via re-exports.
+- The duplicated `isRecord` helper now lives in the shared `extensions/lib/record.ts` (bundled with the package); `net-policy.ts` imports it instead of carrying a private copy — semantics byte-identical to the old one.
+
 ## 0.1.21 — 2026-12-28
 
 ### Fixed
